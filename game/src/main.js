@@ -1,180 +1,247 @@
-// Ember Cup — boot and the one loop: input is read every frame, the world advances
-// in fixed 1/60 s steps (several in a slow frame, none in a fast one), and the
-// renderer paints what is there. The match moves between title, kickoff, play,
-// goal, half-time and full-time; the crowd and the sounds follow the events.
-//
-// ?seed=N fixes the crowd and the bounces. ?shot=cover|kickoff|goal|fulltime
-// (with &seed=N) stages that scene instead of running the loop, paints it twice
-// and sets window.__shotReady for a screenshot.
-import { STEP } from './config.js';
-import { PITCH, VIEW } from './config.js';
-import { createWorld, startMatch, stepWorld } from './world.js';
+// Ember Cup — boot and the game loop: the state machine, the human's
+// controls, and the fixed-step update that ties every module together.
+
+import { CLOCK, PITCH, TUNING } from './config.js';
+import { applyShot, parseShotParams } from './shots.js';
+import { buildCrowd, playCheer, playKick, playWhistle, setMuted } from './crowd.js';
+import { createInput, tickInput, clearEdges, moveVector, aimAngle } from './input.js';
+import { pickControlled, updateTeamAI } from './ai.js';
+import { render } from './render.js';
 import {
-  EVENT_FULLTIME, EVENT_GOAL, EVENT_HALFTIME, EVENT_KICK, EVENT_SAVE,
-  EVENT_TACKLE, EVENT_WHISTLE, PHASE_DEADBALL, PHASE_FULLTIME, PHASE_GOAL,
-  PHASE_HALFTIME, PHASE_KICKOFF, PHASE_PLAY, PHASE_TITLE,
+  awardGoal, createMatch, logEvent, resetMatch, setupKickoff,
+  startFulltime, startHalftime, startSecondHalf, teamPlayers,
 } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, blankCommand, createInput } from './input.js';
-import {
-  createCrowd, crowdGoal, crowdOoh, isMuted, setMuted, soundCheer, soundKick,
-  soundWhistle, standSeats, stepCrowd,
-} from './crowd.js';
-import {
-  SCREEN_FULLTIME, SCREEN_GOAL, SCREEN_HALFTIME, SCREEN_KICKOFF, SCREEN_PAUSED,
-  SCREEN_PLAY, SCREEN_TITLE, createRenderer,
-} from './render.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { bestPassTarget, giveBall, passTo, shootAt, shootAtGoal, slideSteal, tryTrap, updateBall } from './physics.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(seed);
-const crowd = createCrowd(seed + 101, standSeats(PITCH, VIEW));
-const renderer = createRenderer(canvas);
-// The playtest harness reads the live match through this handle.
-window.__world = world;
+const ctx = canvas.getContext('2d');
+canvas.width = 1280; canvas.height = 720;
 
-function screenForPhase(phase, paused) {
-  if (paused) return SCREEN_PAUSED;
-  switch (phase) {
-    case PHASE_TITLE: return SCREEN_TITLE;
-    case PHASE_KICKOFF: return SCREEN_KICKOFF;
-    case PHASE_GOAL: return SCREEN_GOAL;
-    case PHASE_HALFTIME: return SCREEN_HALFTIME;
-    case PHASE_FULLTIME: return SCREEN_FULLTIME;
-    default: return SCREEN_PLAY;
+const params = parseShotParams(window.location.search);
+const match = createMatch(params.seed);
+match.auto = params.auto;
+const crowd = buildCrowd(params.seed);
+const input = createInput(canvas);
+let controlled = null;
+let shotStaged = '';
+let time = 0;
+let lastFrame = performance.now();
+let whistleBlown = { half: 0, full: false };
+
+if (params.shot) {
+  applyShot(match, params.shot, params.seed);
+  shotStaged = params.shot;
+  controlled = match.controlled || null;
+  if (params.shot === 'kickoff') playWhistle();
+}
+
+function startMatch() {
+  resetMatch(match);
+  match.phase = 'kickoff';
+  controlled = teamPlayers(match, 'home').find((p) => p.role === 'FW');
+  match.controlled = controlled;
+  whistleBlown = { half: 0, full: false };
+  playWhistle();
+}
+
+function refreshControlled() {
+  if (match.auto) { controlled = null; match.controlled = null; return; }
+  controlled = pickControlled(match);
+  for (const p of match.players) p.controlled = false;
+  if (controlled) controlled.controlled = true;
+  match.controlled = controlled;
+}
+
+// ---- the human's controls ----------------------------------------------
+
+function updateHuman(dt) {
+  if (!controlled || match.phase !== 'play') return;
+  const p = controlled;
+  const mv = moveVector(input);
+  const sprinting = input.sprint && p.stamina > 1 && (mv.x !== 0 || mv.y !== 0);
+  const speed = TUNING.playerSpeed * (sprinting ? TUNING.sprintMul : 1);
+  if (p.slideT > 0) {
+    p.slideT -= dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  } else {
+    p.vx += (mv.x * speed - p.vx) * Math.min(1, 10 * dt);
+    p.vy += (mv.y * speed - p.vy) * Math.min(1, 10 * dt);
+    if (mv.x !== 0 || mv.y !== 0) p.face = Math.atan2(mv.y, mv.x);
+    p.x = Math.max(PITCH.x0 - 26, Math.min(PITCH.x1 + 26, p.x + p.vx * dt));
+    p.y = Math.max(PITCH.y0 - 16, Math.min(PITCH.y1 + 16, p.y + p.vy * dt));
+  }
+  p.runPhase += dt * Math.hypot(p.vx, p.vy) * 0.06;
+  if (p.kickAnim > 0) p.kickAnim -= dt;
+  if (sprinting) p.stamina = Math.max(0, p.stamina - TUNING.staminaDrain * dt);
+  else p.stamina = Math.min(TUNING.staminaMax, p.stamina + TUNING.staminaRecover * dt);
+  if (p.slideCd > 0) p.slideCd -= dt;
+
+  const hasBall = match.ball.owner === p;
+  if (hasBall) {
+    if (input.passReleased) {
+      const pick = bestPassTarget(match, p, aimAngle(input, p.face));
+      if (pick.player) passTo(match, p, pick.player, input.passHoldDuration > 0.35);
+      playKick(0.4);
+      refreshControlled();
+    }
+    if (input.shootHeld) {
+      match.charging = true;
+      match.charge = Math.min(1, input.shootHoldTime / 0.9);
+    }
+    if (input.shootReleased) {
+      match.charging = false;
+      shootAt(match, p, input.mouseX, input.mouseY, Math.min(1, input.shootHoldDuration / 0.9));
+      playKick(0.8);
+      refreshControlled();
+    }
+  } else {
+    match.charging = false;
+    if (input.slidePressed && p.slideCd <= 0) {
+      p.slideT = TUNING.slideTime; p.slideCd = TUNING.slideCooldown;
+      const spd = Math.hypot(p.vx, p.vy);
+      const dx = spd > 20 ? p.vx / spd : Math.cos(p.face);
+      const dy = spd > 20 ? p.vy / spd : Math.sin(p.face);
+      p.vx = dx * TUNING.slideSpeed; p.vy = dy * TUNING.slideSpeed;
+      if (slideSteal(match, p)) playKick(0.6);
+    }
+  }
+  if (input.clicked) {
+    const mate = teamPlayers(match, 'home')
+      .filter((q) => q !== p)
+      .find((q) => Math.hypot(q.x - input.clickX, q.y - input.clickY) < 34);
+    if (mate && hasBall) { passTo(match, p, mate, false); playKick(0.4); }
+    else if (hasBall) { shootAt(match, p, input.clickX, input.clickY, 0.55); playKick(0.8); refreshControlled(); }
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world, crowd);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world, {
-      screen: scene.screen, crowd, power: null, time: performance.now() / 1000,
-    });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+// ---- the state machine ---------------------------------------------------
+
+function updatePlay(dt) {
+  match.frame++;
+  match.halfElapsed += dt;
+  if (match.crowdWave > 0) match.crowdWave = Math.max(0, match.crowdWave - dt * 0.4);
+  if (match.crowdExcite > 0.2) match.crowdExcite = Math.max(0.2, match.crowdExcite - dt * 0.1);
+  updateHuman(dt);
+  updateTeamAI(match, 'home', match.auto ? null : controlled, dt);
+  updateTeamAI(match, 'away', null, dt);
+  // A pass that left the pitch before the receiver could trap it is still
+  // the receiver's team-mates' job; loose balls get trapped by anyone near.
+  for (const p of match.players) tryTrap(match, p);
+  const outcome = updateBall(match, dt);
+  if (outcome === 'goal') {
+    playCheer(); playWhistle();
+    refreshControlled();
   }
-  requestAnimationFrame(paint);
+  if (match.phase === 'play') {
+    if (match.half === 1 && match.halfElapsed >= CLOCK.halfRealSeconds) {
+      match.halfElapsed = CLOCK.halfRealSeconds;
+      startHalftime(match);
+      playWhistle(true);
+    } else if (match.half === 2 && match.halfElapsed >= CLOCK.halfRealSeconds) {
+      match.halfElapsed = CLOCK.halfRealSeconds;
+      startFulltime(match);
+      playWhistle(true);
+    }
+  }
+  if (match.ball.owner === null && Math.hypot(match.ball.vx, match.ball.vy) < 8 && match.ball.z === 0) {
+    // A dead ball nobody chases (should not happen): nearest player collects.
+    const near = match.players.reduce((a, b) =>
+      Math.hypot(a.x - match.ball.x, a.y - match.ball.y) < Math.hypot(b.x - match.ball.x, b.y - match.ball.y) ? a : b);
+    if (Math.hypot(near.x - match.ball.x, near.y - match.ball.y) < 40) giveBall(match, near);
+  }
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let paused = false;
-  let accumulator = 0;
-  let last = performance.now();
-  let lastCmd = blankCommand();
-  let viewTime = 0;
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each goal.
-  function announce(message) {
-    status.textContent = message;
+function update(dt) {
+  time += dt;
+  tickInput(input, dt);
+  if (input.mutePressed) { match.muted = !match.muted; setMuted(match.muted); }
+  if (input.pausePressed && (match.phase === 'play' || match.phase === 'paused')) {
+    if (match.phase === 'play') { match.prevPhase = 'play'; match.phase = 'paused'; }
+    else match.phase = match.prevPhase;
   }
-
-  function react(events) {
-    if (events & EVENT_GOAL) {
-      crowdGoal(crowd);
-      soundCheer();
-      announce(`Goal! ${world.score.home} - ${world.score.away}.`);
-    }
-    if (events & EVENT_SAVE) {
-      crowdOoh(crowd);
-      announce('Saved by the keeper!');
-    }
-    if (events & EVENT_KICK) soundKick(0.5);
-    if (events & EVENT_TACKLE) soundKick(0.15);
-    if (events & EVENT_WHISTLE) {
-      soundWhistle((events & (EVENT_FULLTIME | EVENT_HALFTIME)) !== 0);
-      if (events & EVENT_HALFTIME) announce('Half time.');
-      if (events & EVENT_FULLTIME) {
-        announce(`Full time. Harbour Lights ${world.score.home}, Ember Rovers ${world.score.away}.`);
+  if (input.startPressed) {
+    if (match.phase === 'title' || match.phase === 'fulltime') startMatch();
+    else if (match.phase === 'halftime') { startSecondHalf(match); playWhistle(); }
+  }
+  if (match.phase === 'title' && shotStaged === '') {
+    // Idle attract mode: keep the teams in formation behind the title.
+    if (match.players.length === 0) setupKickoff(match, 'home');
+  }
+  if (shotStaged) { clearEdges(input); return; } // frozen scene: render only
+  switch (match.phase) {
+    case 'play': updatePlay(dt); break;
+    case 'kickoff':
+      match.phaseT += dt;
+      if (match.phaseT >= TUNING.kickoffPause) {
+        match.phase = 'play'; match.phaseT = 0; match.banner = null;
+        refreshControlled();
       }
-    }
-  }
-
-  function startGame() {
-    startMatch(world);
-    paused = false;
-    accumulator = 0;
-    announce('Playing. Harbour Lights against Ember Rovers.');
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      setMuted(!isMuted());
-      announce(isMuted() ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_CONFIRM) {
-      if (world.phase === PHASE_TITLE || world.phase === PHASE_FULLTIME) startGame();
-      else if (paused) {
-        paused = false;
-        announce('Playing.');
+      break;
+    case 'setpiece':
+      match.phaseT += dt;
+      if (match.phaseT >= TUNING.setpiecePause) {
+        match.phase = 'play'; match.phaseT = 0; match.banner = null;
+        refreshControlled();
       }
-    }
-    if ((actions & ACTION_PAUSE) && world.phase === PHASE_PLAY) {
-      paused = !paused;
-      announce(paused ? 'Paused.' : 'Playing.');
-    }
-  }
-
-  function step() {
-    input.tick(STEP);
-    lastCmd = input.poll();
-    if (world.phase === PHASE_PLAY) {
-      const events = stepWorld(world, lastCmd, STEP);
-      react(events);
-    } else if (world.phase === PHASE_KICKOFF || world.phase === PHASE_GOAL ||
-               world.phase === PHASE_HALFTIME || world.phase === PHASE_DEADBALL) {
-      const events = stepWorld(world, blankCommand(), STEP);
-      react(events);
-    }
-    stepCrowd(crowd, STEP);
-    viewTime += STEP;
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (!paused) {
-      while (accumulator >= STEP) {
-        step();
-        accumulator -= STEP;
+      break;
+    case 'goal':
+      match.phaseT += dt;
+      if (match.phaseT >= TUNING.goalCelebrate) {
+        const conceded = match.goalTeam === 'home' ? 'away' : 'home';
+        setupKickoff(match, conceded);
+        refreshControlled();
       }
-    } else {
-      accumulator = 0;
-    }
-    const power = lastCmd.shootHold ? lastCmd.shootPower : null;
-    renderer.draw(world, {
-      screen: screenForPhase(world.phase, paused),
-      crowd,
-      power,
-      time: viewTime,
-    });
+      break;
+    case 'halftime':
+      match.phaseT += dt;
+      if (match.phaseT >= TUNING.halftimePause && match.auto) startSecondHalf(match);
+      break;
+    case 'fulltime':
+      match.phaseT += dt;
+      if (match.auto && match.phaseT > 2) { /* stay on the full-time screen */ }
+      break;
+    default: break;
   }
+  if (match.phase === 'play' && !match.auto) refreshControlled();
+  clearEdges(input);
+}
 
-  // Leaving the tab pauses a running game rather than letting the clock run unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && world.phase === PHASE_PLAY) {
-      paused = true;
-      announce('Paused.');
-    }
-  });
-
-  announce('Ember Cup. Press Enter or click to kick off.');
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
+  update(dt);
+  render(ctx, match, crowd, match.auto ? null : controlled, time);
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+// Title screen needs a formed-up pitch behind it — but a staged shot scene
+// must stay exactly as shots.js set it.
+if (!shotStaged) {
+  setupKickoff(match, 'home');
+  match.phase = 'title'; match.phaseT = 0; match.banner = null;
+}
+if (shotStaged) controlled = match.controlled || null;
+else refreshControlled();
+requestAnimationFrame(frame);
+
+// ---- debug hooks for headless testing (not part of the game) --------------
+window.__ember = {
+  match, input,
+  startMatch,
+  state: () => ({
+    phase: match.phase, half: match.half,
+    clock: match.half === 1 ? match.halfElapsed * 0.5 : 45 + match.halfElapsed * 0.5,
+    score: { ...match.score }, events: match.events.slice(-30),
+    stats: { ...match.stats },
+    ball: { x: match.ball.x, y: match.ball.y, z: match.ball.z, owner: match.ball.owner ? match.ball.owner.team + '#' + match.ball.owner.num : null, lastTouch: match.ball.lastTouch },
+    controlled: controlled ? controlled.team + '#' + controlled.num : null,
+  }),
+  setAuto: (v) => { match.auto = !!v; refreshControlled(); },
+  kickBall: (vx, vy, vz) => {
+    const b = match.ball; b.owner = null; b.vx = vx; b.vy = vy; b.vz = vz || 0;
+  },
+  placeBall: (x, y, lastTouch) => {
+    const b = match.ball; b.owner = null; b.x = x; b.y = y; b.z = 0; b.vx = 0; b.vy = 0; b.vz = 0;
+    b.lastTouch = lastTouch || 'home'; match.lastTouch = b.lastTouch;
+  },
+};

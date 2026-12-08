@@ -1,185 +1,202 @@
-// Ember Cup — the brains of the nine players you do not control: teammates who
-// hold their shape and offer for a pass, opponents who press, mark and shoot, and
-// keepers who guard their line and dive at shots. Each returns a command in the
-// same shape the keyboard produces, so the world never knows who is driving.
-//
-// A carrier who shoots aims at a corner of the goal (full up or down): aiming
-// at the keeper's chest was saved almost every time, so the controlled shooter
-// — whose shots go through the same carrier brain — could never score.
+// Ember Cup — artificial intelligence: team-mates, opponents and keepers.
+// One job only: decide where every non-controlled player runs and when the
+// AI with the ball passes, dribbles or shoots.
 
-import { GOAL, PITCH, PITCH_CX, PITCH_CY, PLAYER } from './config.js';
-import { blankCommand } from './input.js';
-import { attackedGoal, defendedGoal, formationSpot, pickPassTarget } from './world.js';
+import { PITCH, PITCH_CX, PITCH_CY, TUNING } from './config.js';
+import { attackedGoal, defendedGoal, keeperOf, otherTeam, teamPlayers } from './world.js';
+import { bestPassTarget, passTo, shootAtGoal } from './physics.js';
 
-function dist(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
-/** Steer toward a point: a unit direction, eased off as the player arrives. */
-function seek(player, tx, ty, sprint) {
-  const cmd = blankCommand();
-  const dx = tx - player.x;
-  const dy = ty - player.y;
+// Steer a player toward a point at up to `speed`, with smooth acceleration.
+export function steer(player, tx, ty, speed, dt) {
+  const dx = tx - player.x, dy = ty - player.y;
   const d = Math.hypot(dx, dy);
-  if (d < 4) return cmd;
-  const slow = Math.min(1, d / 60);
-  cmd.mx = (dx / d) * slow;
-  cmd.my = (dy / d) * slow;
-  cmd.sprint = sprint && d > 90;
-  return cmd;
+  if (d < 4) { player.vx *= 0.8; player.vy *= 0.8; return; }
+  // Full speed until close, then ease in: capping speed by distance made a
+  // chaser crawl behind a moving carrier it could never catch.
+  const want = d > 24 ? speed : speed * (d / 24);
+  player.vx += ((dx / d) * want - player.vx) * Math.min(1, 8 * dt);
+  player.vy += ((dy / d) * want - player.vy) * Math.min(1, 8 * dt);
+  player.face = Math.atan2(player.vy, player.vx);
+  player.runPhase += dt * Math.hypot(player.vx, player.vy) * 0.06;
 }
 
-/** The keeper: stand on the line between the ball and the goal, dive at real danger. */
-function keeperCommand(world, keeper) {
-  const ball = world.ball;
-  const goal = defendedGoal(world, keeper.team);
-  const cmd = blankCommand();
-  // The keeper's post: on the bisector between ball and goal centre, a step off the line.
-  const bx = ball.x - goal.x;
-  const by = ball.y - goal.y;
-  const bl = Math.hypot(bx, by) || 1;
-  const px = goal.x + (bx / bl) * 34;
-  const py = goal.y + (by / bl) * 34;
-  // Only a loose ball flying at the goal makes the keeper dive; a carrier
-  // nearby is held on the line instead, so the keeper is never dragged out.
-  const flyingAtGoal = ball.owner === null
-    && (goal.x - ball.x) * ball.vx > 0
-    && Math.abs(ball.vx) > 350
-    && Math.abs(ball.x - goal.x) < 340 && ball.z < 50;
-  if (ball.owner === keeper) {
-    // Keeper has it: roll it out to the nearest defender after a beat.
-    const mate = world.players
-      .filter((p) => p.team === keeper.team && p.role === 'DF')
-      .sort((a, b) => dist(a, keeper) - dist(b, keeper))[0];
-    if (mate) {
-      cmd.passTap = true;
-      cmd.passHoldTime = 0;
-      // Aim the pass by facing the mate: the world picks the target from the facing.
-      const dx = mate.x - keeper.x;
-      const dy = mate.y - keeper.y;
-      const d = Math.hypot(dx, dy) || 1;
-      cmd.mx = dx / d;
-      cmd.my = dy / d;
-    }
-    return cmd;
-  }
-  if (flyingAtGoal && ball.owner === null) {
-    // Dive: race the ball's path to the goal line, committing to one guess.
-    // The guess is drawn once per shot and then held: re-drawing it every
-    // step let the errors average out and the keeper saved everything.
-    // The dive target sits ON the line: aiming 10 px behind it made the keeper
-    // slow down as he approached the line (he is clamped to the pitch) and
-    // arrive a step too late on every shot once goals counted at the line.
-    if (keeper.diveKey !== world.shots) {
-      keeper.diveKey = world.shots;
-      keeper.diveErr = (world.rng() - 0.5) * 50;
-    }
-    const t = Math.max(0, (goal.x - ball.x) / (ball.vx || 1));
-    const iy = ball.y + ball.vy * Math.min(t, 0.6) + keeper.diveErr;
-    const dive = seek(keeper, goal.x, iy, true);
-    dive.burst = true;
-    return dive;
-  }
-  return seek(keeper, px, py, false);
+function movePlayer(player, dt) {
+  player.x = clamp(player.x + player.vx * dt, PITCH.x0 - 26, PITCH.x1 + 26);
+  player.y = clamp(player.y + player.vy * dt, PITCH.y0 - 16, PITCH.y1 + 16);
+  if (player.kickAnim > 0) player.kickAnim -= dt;
 }
 
-/** A carrier dribbles at goal, passes when pressed, shoots when in range. */
-function carrierCommand(world, carrier) {
-  const ball = world.ball;
-  const goal = attackedGoal(world, carrier.team);
-  const cmd = blankCommand();
+// Where an off-ball outfield player should stand: home spot pulled toward
+// the ball when their team has it, or goal-side of the ball when defending.
+function supportSpot(match, player) {
+  const ball = match.ball;
+  const hasBall = ball.owner && ball.owner.team === player.team;
+  const dir = player.team === 'home'
+    ? (match.half === 1 ? 1 : -1) : (match.half === 1 ? -1 : 1);
+  const pull = hasBall ? 0.55 : 0.18;
+  const tx = player.homeX + (ball.x - player.homeX) * pull + dir * (hasBall ? 110 : -30);
+  const ty = player.homeY + (ball.y - player.homeY) * pull;
+  return { x: clamp(tx, PITCH.x0 + 10, PITCH.x1 - 10), y: clamp(ty, PITCH.y0 + 10, PITCH.y1 - 10) };
+}
+
+// The keeper shadows the ball along the goal line and dives at fast shots.
+export function updateKeeper(match, keeper, dt) {
+  const ball = match.ball;
+  const goal = defendedGoal(match, keeper.team);
+  const gx = goal.x + (goal.x < PITCH_CX ? 26 : -26);
+  if (keeper.diveT > 0) {
+    keeper.diveT -= dt;
+    // Track the ball's predicted crossing point every frame and stop on it,
+    // instead of sliding past it at full speed.
+    const speed = Math.hypot(ball.vx, ball.vy) || 1;
+    const t = clamp(Math.abs(ball.x - goal.x) / speed, 0.05, 1);
+    const iy = clamp(ball.y + ball.vy * t, PITCH_CY - 68, PITCH_CY + 68);
+    const dx = gx - keeper.x, dy = iy - keeper.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 16) { keeper.diveT = 0; keeper.vx = 0; keeper.vy = 0; }
+    else {
+      const step = Math.min(d, TUNING.keeperDiveSpeed * dt);
+      keeper.x += (dx / d) * step;
+      keeper.y += (dy / d) * step;
+    }
+    keeper.x = clamp(keeper.x, PITCH.x0 - 20, PITCH.x1 + 20);
+    keeper.y = clamp(keeper.y, PITCH.y0 - 10, PITCH.y1 + 10);
+    // A diving keeper's body blocks the ball: parry it away.
+    if (!ball.owner && ball.z < 24 && Math.hypot(ball.x - keeper.x, ball.y - keeper.y) < 26) {
+      ball.vx = -ball.vx * 0.35 + (goal.x < PITCH_CX ? 120 : -120);
+      ball.vy = (ball.y - PITCH_CY) * 2.2 + (Math.random() - 0.5) * 120;
+      ball.vz = 130;
+      ball.lastTouch = keeper.team;
+    }
+    return;
+  }
+  const targetY = clamp(PITCH_CY + (ball.y - PITCH_CY) * 0.42, PITCH_CY - 62, PITCH_CY + 62);
+  const ballSpeed = Math.hypot(ball.vx, ball.vy);
+  const headingToGoal = ball.owner === null && ballSpeed > 260 &&
+    ((goal.x < PITCH_CX && ball.vx < 0) || (goal.x > PITCH_CX && ball.vx > 0));
+  if (headingToGoal && Math.abs(ball.x - goal.x) < TUNING.keeperReact + 90) {
+    const t = clamp(Math.abs(ball.x - goal.x) / Math.max(1, ballSpeed), 0.05, 1);
+    const iy = clamp(ball.y + ball.vy * t, PITCH_CY - 68, PITCH_CY + 68);
+    keeper.diveT = 0.55;
+    keeper.diveX = (gx - keeper.x) * 1.2;
+    keeper.diveY = (iy - keeper.y) * 3.2;
+    const dl = Math.hypot(keeper.diveX, keeper.diveY) || 1;
+    const sp = TUNING.keeperDiveSpeed;
+    keeper.diveX = (keeper.diveX / dl) * sp;
+    keeper.diveY = (keeper.diveY / dl) * sp;
+    return;
+  }
+  steer(keeper, gx, targetY, TUNING.keeperSpeed, dt);
+  movePlayer(keeper, dt);
+}
+
+// The AI ball carrier: dribble upfield, pass when pressed or a mate is open,
+// shoot when the goal is close. Returns nothing; acts through physics.
+export function updateCarrier(match, carrier, dt) {
+  carrier.aiT -= dt;
+  if (carrier.aiT > 0) return;
+  carrier.aiT = TUNING.aiThink;
+  const ball = match.ball;
+  // A keeper who catches the ball distributes at once, never dribbles out.
+  if (carrier.role === 'GK') {
+    const pick = bestPassTarget(match, carrier, Math.atan2(attackedGoal(match, carrier.team).y - carrier.y, attackedGoal(match, carrier.team).x - carrier.x));
+    if (pick.player) { passTo(match, carrier, pick.player, false); return; }
+  }
+  const goal = attackedGoal(match, carrier.team);
   const goalDist = Math.hypot(goal.x - carrier.x, goal.y - carrier.y);
-  const nearestFoe = world.players
+  const nearestFoe = match.players
     .filter((p) => p.team !== carrier.team)
-    .sort((a, b) => dist(a, carrier) - dist(b, carrier))[0];
-  const pressure = nearestFoe ? dist(nearestFoe, carrier) : 999;
-  if (goalDist < PLAYER.shootRange - 20 && pressure > 55) {
-    // In range with room: shoot at a corner, power by distance.
-    // Full up/down aims at the far corner of the goal.
-    cmd.shootRelease = true;
-    cmd.shootPower = Math.min(1, 0.35 + (goalDist / PLAYER.shootRange) * 0.6);
-    cmd.my = carrier.y < PITCH_CY ? -1 : 1;
-    return cmd;
+    .reduce((best, p) => {
+      const d = Math.hypot(p.x - carrier.x, p.y - carrier.y);
+      return d < best.d ? { p, d } : best;
+    }, { p: null, d: 1e9 });
+  const pressed = nearestFoe.d < 46;
+  if (goalDist < 360 || (goalDist < 420 && pressed)) {
+    shootAtGoal(match, carrier, goalDist < 190 ? 0.85 : 0.6);
+    return;
   }
-  if (pressure < 34) {
-    // Pressed: pass to the teammate with the most room.
-    const target = pickPassTarget(world, carrier, { x: carrier.faceX, y: carrier.faceY });
-    if (target) {
-      cmd.passTap = true;
-      cmd.passHoldTime = 0;
-      const dx = target.x - carrier.x;
-      const dy = target.y - carrier.y;
-      const d = Math.hypot(dx, dy) || 1;
-      cmd.mx = dx / d;
-      cmd.my = dy / d;
-      return cmd;
+  const pick = bestPassTarget(match, carrier, Math.atan2(goal.y - carrier.y, goal.x - carrier.x));
+  const mateOpen = pick.player && Math.hypot(pick.player.x - carrier.x, pick.player.y - carrier.y) > 90;
+  // Pressed: usually pass, but not into a marked mate and not every time —
+  // sometimes the carrier swerves past instead. Unpressed: pass only to a
+  // genuinely open mate, otherwise keep dribbling.
+  if (pick.player && pick.score > -1.6 && (pressed ? Math.random() < 0.45 : (mateOpen && Math.random() < 0.2))) {
+    passTo(match, carrier, pick.player, pressed && Math.random() < 0.4);
+    return;
+  }
+}
+
+// Dribbling runs EVERY frame (not only on think ticks): the carrier pushes
+// toward goal, swerving away from the nearest defender. Keepers never
+// dribble — they distribute and stay home.
+export function dribbleCarrier(match, carrier, dt) {
+  if (carrier.role === 'GK') return;
+  const goal = attackedGoal(match, carrier.team);
+  const nearestFoe = match.players
+    .filter((p) => p.team !== carrier.team)
+    .reduce((best, p) => {
+      const d = Math.hypot(p.x - carrier.x, p.y - carrier.y);
+      return d < best.d ? { p, d } : best;
+    }, { p: null, d: 1e9 });
+  const gx = goal.x, gy = PITCH_CY + (carrier.y < PITCH_CY ? 26 : -26);
+  let ax = gx - carrier.x, ay = gy - carrier.y;
+  if (nearestFoe.p) {
+    ax += (carrier.x - nearestFoe.p.x) * 0.7;
+    ay += (carrier.y - nearestFoe.p.y) * 0.7;
+  }
+  const d = Math.hypot(ax, ay) || 1;
+  steer(carrier, carrier.x + (ax / d) * 60, carrier.y + (ay / d) * 60, TUNING.playerSpeed * 0.98, dt);
+}
+
+// One AI tick for a whole team: carrier acts, chaser presses, the rest hold
+// shape. `controlled` is the human's player (home, unless auto mode).
+export function updateTeamAI(match, team, controlled, dt) {
+  const ball = match.ball;
+  const players = teamPlayers(match, team);
+  const keeper = keeperOf(match, team);
+  for (const p of players) {
+    if (p === keeper) {
+      if (ball.owner === p) { updateCarrier(match, p, dt); if (ball.owner === p) dribbleCarrier(match, p, dt); movePlayer(p, dt); continue; }
+      updateKeeper(match, p, dt); continue;
     }
+    if (p === controlled) continue;
+    if (ball.owner === p) { updateCarrier(match, p, dt); if (ball.owner === p) dribbleCarrier(match, p, dt); movePlayer(p, dt); continue; }
+    const hasBall = ball.owner && ball.owner.team === team;
+    if (!hasBall && !ball.owner) {
+      // Loose ball: the nearest outfield player chases it.
+      const chasers = players.filter((q) => q.role !== 'GK');
+      const nearest = chasers.reduce((a, b) =>
+        Math.hypot(a.x - ball.x, a.y - ball.y) < Math.hypot(b.x - ball.x, b.y - ball.y) ? a : b);
+      if (p === nearest) {
+        steer(p, ball.x, ball.y, TUNING.playerSpeed * 1.04, dt);
+        movePlayer(p, dt);
+        continue;
+      }
+    }
+    if (!hasBall && ball.owner && ball.owner.team !== team) {
+      // Defending: nearest player presses the carrier, others hold shape.
+      const chasers = players.filter((q) => q.role !== 'GK');
+      const nearest = chasers.reduce((a, b) =>
+        Math.hypot(a.x - ball.owner.x, a.y - ball.owner.y) < Math.hypot(b.x - ball.owner.x, b.y - ball.owner.y) ? a : b);
+      if (p === nearest) {
+        steer(p, ball.owner.x, ball.owner.y, TUNING.playerSpeed * 1.02, dt);
+        movePlayer(p, dt);
+        continue;
+      }
+    }
+    const spot = supportSpot(match, p);
+    steer(p, spot.x, spot.y, TUNING.playerSpeed * 0.72, dt);
+    movePlayer(p, dt);
   }
-  // Dribble at goal, bending away from the nearest defender.
-  let gx = goal.x;
-  let gy = goal.y + (carrier.y < PITCH_CY ? 30 : -30);
-  if (nearestFoe && pressure < 90) {
-    const awayX = carrier.x - nearestFoe.x;
-    const awayY = carrier.y - nearestFoe.y;
-    const d = Math.hypot(awayX, awayY) || 1;
-    gx += (awayX / d) * 60;
-    gy += (awayY / d) * 60;
-  }
-  return seek(carrier, gx, gy, goalDist > 200);
 }
 
-/** One AI brain for a single player, given the whole world. */
-export function aiCommand(world, player, dt) {
-  void dt;
-  const ball = world.ball;
-  if (player.role === 'GK') return keeperCommand(world, player);
-
-  const myTeamHasBall = ball.owner !== null && ball.owner.team === player.team;
-  const iHaveBall = ball.owner === player;
-  if (iHaveBall) return carrierCommand(world, player);
-
-  const foes = world.players.filter((p) => p.team !== player.team);
-  const nearestFoeToBall = foes
-    .filter((p) => p.role !== 'GK')
-    .sort((a, b) => dist(a, ball) - dist(b, ball))[0];
-  const mates = world.players.filter((p) => p.team === player.team && p.role !== 'GK');
-  const nearestMateToBall = mates
-    .sort((a, b) => dist(a, ball) - dist(b, ball))[0];
-
-  if (ball.owner === null) {
-    // Loose ball: the nearest of my team chases it, the rest hold shape.
-    if (player === nearestMateToBall) return seek(player, ball.x, ball.y, true);
-    const spot = formationSpot(world, player);
-    return seek(player, spot.x + (ball.x - PITCH_CX) * 0.18, spot.y + (ball.y - PITCH_CY) * 0.18, false);
-  }
-
-  if (myTeamHasBall) {
-    // Support: push up into space, staying goal-side of the ball's line.
-    const spot = formationSpot(world, player);
-    const push = player.role === 'FW' ? 0.42 : player.role === 'MF' ? 0.3 : 0.16;
-    const attack = player.team === 'home' ? world.homeAttack : -world.homeAttack;
-    const sx = spot.x + attack * (ball.x - spot.x) * push;
-    const sy = spot.y + (ball.y - spot.y) * push;
-    // Keep width: drift away from the carrier so a pass has a lane.
-    const carrier = ball.owner;
-    const away = dist(player, carrier) < 90
-      ? { x: player.x - carrier.x, y: player.y - carrier.y }
-      : { x: 0, y: 0 };
-    const ad = Math.hypot(away.x, away.y) || 1;
-    return seek(player, sx + (away.x / ad) * 40, sy + (away.y / ad) * 40, false);
-  }
-
-  // Defending: the nearest presses the carrier, the next marks goal-side, the rest drop.
-  if (player === nearestFoeToBall) {
-    const cmd = seek(player, ball.x, ball.y, true);
-    if (dist(player, ball.owner) < 42 && player.slideCd <= 0) cmd.slideTap = true;
-    return cmd;
-  }
-  const goal = defendedGoal(world, player.team);
-  const spot = formationSpot(world, player);
-  const gx = goal.x + (spot.x - goal.x) * 0.55;
-  const gy = goal.y + (spot.y - goal.y) * 0.55 + (ball.y - PITCH_CY) * 0.25;
-  return seek(player, gx, gy, false);
+// The human's auto-switch: nearest home outfielder to the ball defends.
+export function pickControlled(match) {
+  const ball = match.ball;
+  const field = teamPlayers(match, 'home').filter((p) => p.role !== 'GK');
+  if (ball.owner && ball.owner.team === 'home') return ball.owner;
+  return field.reduce((a, b) =>
+    Math.hypot(a.x - ball.x, a.y - ball.y) < Math.hypot(b.x - ball.x, b.y - ball.y) ? a : b);
 }
-
-export { GOAL };

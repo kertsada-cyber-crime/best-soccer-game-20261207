@@ -1,103 +1,189 @@
-// Ember Cup — ball physics: rolling and flying, friction, gravity, post bounces
-// and the soft push between a loose ball and a player. No rules live here, only motion.
+// Ember Cup — ball physics: rolling, flying, posts, traps, passes and shots.
+// One job only: how the ball moves and changes hands.
 
-import { BALL, GOAL, PITCH } from './config.js';
+import { PITCH, PITCH_CX, PITCH_CY, TUNING } from './config.js';
+import { awardDeadBall, awardGoal, awardThrowIn, otherTeam } from './world.js';
 
-/** Move the ball one step: integrate, pull a flying ball down, bounce it off the ground. */
-export function stepBall(ball, dt) {
-  ball.x += ball.vx * dt;
-  ball.y += ball.vy * dt;
-  ball.z += ball.vz * dt;
-  if (ball.z > 0 || ball.vz !== 0) {
-    ball.vz -= BALL.gravity * dt;
-    if (ball.z <= 0) {
-      ball.z = 0;
-      ball.vz = Math.abs(ball.vz) > 70 ? -ball.vz * BALL.bounce : 0;
-    }
-  }
-  const drag = ball.z > 0 ? BALL.airDrag : BALL.friction;
-  const keep = Math.max(0, 1 - drag * dt);
-  ball.vx *= keep;
-  ball.vy *= keep;
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed > BALL.maxSpeed) {
-    ball.vx = (ball.vx / speed) * BALL.maxSpeed;
-    ball.vy = (ball.vy / speed) * BALL.maxSpeed;
-  }
-}
+export const BALL_R = 9;
 
-/** Is the ball inside the goal mouth (between the posts, under the bar)? */
-export function insideMouth(y, z) {
-  const top = PITCH.y + PITCH.h / 2 - GOAL.mouth / 2;
-  const bottom = PITCH.y + PITCH.h / 2 + GOAL.mouth / 2;
-  return y > top && y < bottom && z < GOAL.bar;
-}
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
-/** The two post positions for the goal on the given side ('left' or 'right'). */
-export function postPositions(side) {
-  const x = side === 'left' ? PITCH.x : PITCH.x + PITCH.w;
-  const cy = PITCH.y + PITCH.h / 2;
-  return [
-    { x, y: cy - GOAL.mouth / 2 },
-    { x, y: cy + GOAL.mouth / 2 },
-  ];
-}
-
-/**
- * Bounce the ball off a post. Posts are small circles; a hit reflects the ball's
- * velocity around the post's normal and nudges the ball clear so it cannot stick.
- * Returns true when a post was hit.
- */
-export function bounceOffPosts(ball) {
-  for (const side of ['left', 'right']) {
-    for (const post of postPositions(side)) {
-      const dx = ball.x - post.x;
-      const dy = ball.y - post.y;
-      const dist = Math.hypot(dx, dy);
-      const min = BALL.radius + GOAL.post;
-      if (dist < min && dist > 0.001 && ball.z < GOAL.bar) {
-        const nx = dx / dist;
-        const ny = dy / dist;
-        const along = ball.vx * nx + ball.vy * ny;
-        if (along < 0) {
-          ball.vx -= 2 * along * nx;
-          ball.vy -= 2 * along * ny;
+// A loose ball touching a post bounces off it. Posts stand at the four
+// corners of the two goal mouths and only stop a low ball.
+function bounceOffPosts(ball) {
+  if (ball.z > PITCH.crossbarZ) return;
+  for (const gx of [PITCH.x0, PITCH.x1]) {
+    for (const gy of [PITCH_CY - PITCH.goalHalf, PITCH_CY + PITCH.goalHalf]) {
+      const dx = ball.x - gx, dy = ball.y - gy;
+      const d = Math.hypot(dx, dy);
+      const min = BALL_R + PITCH.postRadius;
+      if (d > 0.01 && d < min) {
+        const nx = dx / d, ny = dy / d;
+        const dot = ball.vx * nx + ball.vy * ny;
+        if (dot < 0) {
+          ball.vx -= 2 * dot * nx; ball.vy -= 2 * dot * ny;
+          ball.vx *= 0.72; ball.vy *= 0.72;
         }
-        ball.x = post.x + nx * (min + 0.5);
-        ball.y = post.y + ny * (min + 0.5);
-        return true;
+        ball.x = gx + nx * min; ball.y = gy + ny * min;
       }
     }
+  }
+}
+
+// Returns 'goal' | 'dead' | 'throw' | null. Goal-line crossings are decided
+// HERE and only here: a ball that crosses the line never bounces back.
+export function checkOutOfBounds(match) {
+  const ball = match.ball;
+  if (ball.x < PITCH.x0 - 2 || ball.x > PITCH.x1 + 2) {
+    const goalX = ball.x < PITCH_CX ? PITCH.x0 : PITCH.x1;
+    const inMouth = Math.abs(ball.y - PITCH_CY) < PITCH.goalHalf - 2;
+    if (inMouth && ball.z < PITCH.crossbarZ) return awardGoal(match, goalX), 'goal';
+    return awardDeadBall(match, goalX), 'dead';
+  }
+  if (ball.y < PITCH.y0 - 2 || ball.y > PITCH.y1 + 2) {
+    awardThrowIn(match, ball.x, ball.y);
+    return 'throw';
+  }
+  return null;
+}
+
+export function updateBall(match, dt) {
+  const ball = match.ball;
+  if (ball.owner) {
+    // Glued to its owner's feet, just ahead of them.
+    const o = ball.owner;
+    ball.x = o.x + Math.cos(o.face) * 15;
+    ball.y = o.y + Math.sin(o.face) * 15;
+    ball.z = 0; ball.vx = 0; ball.vy = 0; ball.vz = 0;
+    return null;
+  }
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+  const fr = ball.z > 1 ? TUNING.ballAirFriction : TUNING.ballFriction;
+  const damp = Math.max(0, 1 - fr * dt);
+  ball.vx *= damp; ball.vy *= damp;
+  if (Math.hypot(ball.vx, ball.vy) < 6) { ball.vx = 0; ball.vy = 0; }
+  if (ball.z > 0 || ball.vz !== 0) {
+    ball.z += ball.vz * dt;
+    ball.vz -= TUNING.ballGravity * dt;
+    if (ball.z <= 0) {
+      ball.z = 0;
+      ball.vz = ball.vz < -60 ? -ball.vz * 0.42 : 0;
+    }
+  }
+  bounceOffPosts(ball);
+  return checkOutOfBounds(match);
+}
+
+// A free ball close to a player who is not sliding past it gets trapped —
+// except by the player who just kicked it: without this guard the passer
+// re-traps their own pass on the same frame (the ball starts glued to their
+// feet), so no pass ever leaves and a keeper dribbles the ball end to end.
+export function tryTrap(match, player) {
+  const ball = match.ball;
+  if (ball.owner || ball.z > 14) return false;
+  if (ball.kickedBy === player && match.frame - (ball.kickedAtFrame || 0) < 25) return false;
+  const speed = Math.hypot(ball.vx, ball.vy);
+  if (speed > 620) return false;
+  const d = Math.hypot(ball.x - player.x, ball.y - player.y);
+  if (d < TUNING.trapRadius + (speed > 300 ? 4 : 0)) {
+    ball.owner = player; ball.vx = 0; ball.vy = 0; ball.vz = 0; ball.z = 0;
+    ball.lastTouch = player.team; match.lastTouch = player.team;
+    ball.kickedBy = null;
+    return true;
   }
   return false;
 }
 
-/**
- * Keep a loose ball from passing through a player: push the ball out of the
- * player's circle and hand a little of its speed to the player. Returns true on contact.
- */
-export function pushBallOutOfPlayer(ball, player) {
-  const dx = ball.x - player.x;
-  const dy = ball.y - player.y;
-  const dist = Math.hypot(dx, dy);
-  const min = BALL.radius + player.radius;
-  if (dist >= min || dist < 0.001 || ball.z > 18) return false;
-  const nx = dx / dist;
-  const ny = dy / dist;
-  ball.x = player.x + nx * min;
-  ball.y = player.y + ny * min;
-  const along = ball.vx * nx + ball.vy * ny;
-  if (along < 0) {
-    ball.vx -= along * nx;
-    ball.vy -= along * ny;
-  }
-  return true;
+export function giveBall(match, player) {
+  const ball = match.ball;
+  ball.owner = player; ball.vx = 0; ball.vy = 0; ball.vz = 0; ball.z = 0;
+  ball.lastTouch = player.team; match.lastTouch = player.team;
 }
 
-/** Clamp a point inside the pitch (with a margin), used for throw-ins and goal kicks. */
-export function clampToPitch(x, y, margin) {
-  return {
-    x: Math.min(PITCH.x + PITCH.w - margin, Math.max(PITCH.x + margin, x)),
-    y: Math.min(PITCH.y + PITCH.h - margin, Math.max(PITCH.y + margin, y)),
-  };
+export function looseBall(match, vx, vy, vz, team) {
+  const ball = match.ball;
+  ball.owner = null; ball.vx = vx; ball.vy = vy; ball.vz = vz || 0;
+  ball.lastTouch = team; match.lastTouch = team;
+}
+
+// Pass, through ball and shot: the three ways a ball leaves a player's feet.
+import { attackedGoal, teamPlayers } from './world.js';
+
+export function passTo(match, passer, target, through) {
+  const ball = match.ball;
+  const lead = through ? TUNING.passLead : 0.12;
+  const tx = target.x + (target.vx || 0) * lead + (through ? (target.x - passer.x) * 0.25 : 0);
+  const ty = target.y + (target.vy || 0) * lead + (through ? (target.y - passer.y) * 0.25 : 0);
+  const dx = tx - ball.x, dy = ty - ball.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const speed = through ? TUNING.throughSpeed : TUNING.passSpeed;
+  passer.face = Math.atan2(dy, dx);
+  passer.kickAnim = 0.22;
+  ball.kickedBy = passer; ball.kickedAtFrame = match.frame;
+  looseBall(match, (dx / d) * speed, (dy / d) * speed, 0, passer.team);
+  return target;
+}
+
+// Best team-mate to pass to in roughly direction `angle` (radians).
+// Returns { player, score }; mates crowded by an opponent score badly,
+// so the ball is not passed straight into a defender.
+export function bestPassTarget(match, passer, angle) {
+  const mates = teamPlayers(match, passer.team).filter((p) => p !== passer);
+  let best = null, bestScore = -1e9;
+  for (const m of mates) {
+    const dx = m.x - passer.x, dy = m.y - passer.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const ang = Math.atan2(dy, dx);
+    let diff = Math.abs(ang - angle);
+    if (diff > Math.PI) diff = 2 * Math.PI - diff;
+    let score = Math.cos(diff) * 2 - d / 700;
+    const nearestFoe = match.players
+      .filter((p) => p.team !== passer.team)
+      .reduce((b, p) => Math.min(b, Math.hypot(p.x - m.x, p.y - m.y)), 1e9);
+    if (nearestFoe < 55) score -= (55 - nearestFoe) / 25;
+    if (score > bestScore) { bestScore = score; best = m; }
+  }
+  return { player: best, score: bestScore };
+}
+
+// Shoot at a point (a goal corner, or the mouse). Power 0..1 lifts the ball.
+export function shootAt(match, shooter, tx, ty, power) {
+  const ball = match.ball;
+  const dx = tx - ball.x, dy = ty - ball.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const speed = TUNING.shotBase + TUNING.shotPower * power;
+  shooter.face = Math.atan2(dy, dx);
+  shooter.kickAnim = 0.28;
+  match.stats.shots++;
+  match.stats.shotsBy[shooter.team]++;
+  ball.kickedBy = shooter; ball.kickedAtFrame = match.frame;
+  looseBall(
+    match,
+    (dx / d) * speed, (dy / d) * speed,
+    TUNING.shotLift + TUNING.shotLiftPower * power,
+    shooter.team,
+  );
+}
+
+// Shoot at the far post of the goal this player attacks. AI shots carry a
+// little error, so some fly wide and produce corners and goal kicks.
+export function shootAtGoal(match, shooter, power) {
+  const goal = attackedGoal(match, shooter.team);
+  const farY = PITCH_CY + (shooter.y < PITCH_CY ? 44 : -44) + (Math.random() - 0.5) * 112;
+  shootAt(match, shooter, goal.x, farY, power);
+}
+
+// A slide tackle: if an opponent's ball is in reach, it comes loose.
+export function slideSteal(match, tackler) {
+  const ball = match.ball;
+  if (!ball.owner || ball.owner.team === tackler.team) return false;
+  const d = Math.hypot(ball.owner.x - tackler.x, ball.owner.y - tackler.y);
+  if (d < TUNING.stealRadius + 16) {
+    const o = ball.owner;
+    ball.kickedBy = tackler; ball.kickedAtFrame = match.frame;
+    looseBall(match, (o.x - tackler.x) * 2.2, (o.y - tackler.y) * 2.2, 0, tackler.team);
+    return true;
+  }
+  return false;
 }

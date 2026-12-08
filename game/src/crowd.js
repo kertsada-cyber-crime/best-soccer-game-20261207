@@ -1,158 +1,112 @@
-// Ember Cup — the crowd in the stands and every sound the game makes.
-// The crowd is a field of little supporters — a shirt-coloured body with a
-// head, each a slightly different size — who sway, jump and roll a Mexican
-// wave down the stand when a goal goes in; the sounds are all synthesised
-// with WebAudio, so the game loads no audio file.
+// Ember Cup — the crowd and the sound: stands full of people who jump and
+// wave when a goal goes in, plus synthesised WebAudio (no audio files).
+// One job only: atmosphere.
 
-import { createRng } from './config.js';
+import { PITCH } from './config.js';
 
-/** Shirt colours the crowd wears, and the skin tones of their heads. */
-export const CROWD_SHIRTS = ['#e8e4d8', '#d94f3d', '#2f7fe0', '#f2c94c', '#7ec850', '#e88bb0', '#8b93a3'];
-export const CROWD_SKINS = ['#f0c8a0', '#e0ac69', '#c68642', '#8d5524', '#f5d0a9'];
-
-/** Build the crowd: one supporter per seat, with a seat position, a personal phase and size. */
-export function createCrowd(seed, seats) {
-  const rng = createRng(seed);
-  const fans = seats.map((seat) => ({
-    x: seat.x,
-    y: seat.y,
-    phase: rng() * Math.PI * 2,
-    hue: rng(),
-    skin: rng(),
-    size: 0.85 + rng() * 0.5,
-    jump: 0,
-  }));
-  return {
-    fans,
-    /** 0 = quiet, 1 = roaring. Rises on a goal, fades slowly. */
-    excitement: 0.25,
-    waveT: 0,
-    /** How far the Mexican wave has travelled across the stands, in pixels. */
-    waveX: -200,
-    time: 0,
+// Tiny deterministic RNG so a seeded screenshot stages the same crowd.
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-/** Lay seats out in the stands ringing the pitch, in stepped rows. */
-export function standSeats(pitch, view) {
-  const seats = [];
-  const gap = 17;
-  for (let x = 14; x < view.width - 10; x += gap) {
-    for (const y of [22, 42, 62, 82]) seats.push({ x, y });
-    for (const y of [view.height - 78, view.height - 58, view.height - 38, view.height - 18]) seats.push({ x, y });
+const SHIRT_COLORS = [
+  '#e8e4da', '#d8442a', '#1d6fd1', '#ffd23e', '#3fae5a', '#e07ab0',
+  '#f4f6f8', '#22262b', '#7a4fd0', '#e8912a', '#2ab0c9', '#c94f6d',
+];
+const SKINS = ['#e8b98a', '#c98d5f', '#8a5a3b', '#f0c8a0', '#6e4426'];
+
+export function buildCrowd(seed) {
+  const rand = mulberry32(seed);
+  const people = [];
+  // Two stands: a top tier and a bottom tier, each three rows deep.
+  for (const side of ['top', 'bottom']) {
+    for (let row = 0; row < 3; row++) {
+      const yBase = side === 'top' ? 18 + row * 20 : 706 - row * 20;
+      for (let x = 46; x < 1240; x += 15) {
+        if (rand() < 0.12) continue; // gaps keep it from looking tiled
+        people.push({
+          x: x + (rand() - 0.5) * 7, y: yBase + (rand() - 0.5) * 4,
+          shirt: SHIRT_COLORS[(rand() * SHIRT_COLORS.length) | 0],
+          skin: SKINS[(rand() * SKINS.length) | 0],
+          phase: rand() * Math.PI * 2,
+          jump: 0.4 + rand() * 0.9, side,
+        });
+      }
+    }
   }
-  for (let y = pitch.y + 10; y < pitch.y + pitch.h; y += gap) {
-    for (const x of [22, 42, 62]) seats.push({ x, y });
-    for (const x of [view.width - 62, view.width - 42, view.width - 22]) seats.push({ x, y });
-  }
-  return seats;
+  return people;
 }
 
-/** Advance the crowd one step: excitement fades, the wave rolls on after a goal. */
-export function stepCrowd(crowd, dt) {
-  crowd.time += dt;
-  crowd.excitement = Math.max(0.18, crowd.excitement - dt * 0.12);
-  if (crowd.waveT > 0) {
-    crowd.waveT -= dt;
-    crowd.waveX += dt * 520;
-  }
+// The crowd's excitement level (0..1) drives how high they jump.
+export function crowdJump(match, person, time) {
+  const wave = match.crowdWave > 0
+    ? Math.sin(time * 6 - person.x * 0.012) * 5 * match.crowdWave : 0;
+  const bounce = Math.abs(Math.sin(time * 2.2 + person.phase)) * 2 * (0.3 + match.crowdExcite);
+  return wave + bounce * person.jump;
 }
 
-/** A goal: the crowd erupts and a wave starts at the left stand. */
-export function crowdGoal(crowd) {
-  crowd.excitement = 1;
-  crowd.waveT = 4;
-  crowd.waveX = -200;
-}
-
-/** A near miss or a save: a short gasp, half the roar. */
-export function crowdOoh(crowd) {
-  crowd.excitement = Math.max(crowd.excitement, 0.6);
-}
-
-// ---- Sound: one lazy AudioContext, three synthetic effects. ----
-
-let audio = null;
+let audioCtx = null;
 let muted = false;
+let cheerNodes = [];
 
-export function setMuted(value) {
-  muted = value;
-}
+export function setMuted(value) { muted = value; }
 
-export function isMuted() {
-  return muted;
-}
-
-function context() {
-  if (muted) return null;
-  try {
-    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
-    if (audio.state === 'suspended') void audio.resume();
-    return audio;
-  } catch {
-    return null;
+function ctx() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
   }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
 }
 
-/** A referee's whistle: two tones, then a long blast. */
-export function soundWhistle(long) {
-  const ctx = context();
-  if (!ctx) return;
-  const now = ctx.currentTime;
-  const bursts = long ? [[0, 0.7], [0.85, 0.5]] : [[0, 0.18], [0.24, 0.18]];
-  for (const [at, dur] of bursts) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(2350, now + at);
-    osc.frequency.setValueAtTime(2150, now + at + dur / 2);
-    gain.gain.setValueAtTime(0.0001, now + at);
-    gain.gain.exponentialRampToValueAtTime(0.12, now + at + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + at + dur);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now + at);
-    osc.stop(now + at + dur + 0.05);
-  }
+function tone(freq, dur, type, gain, when = 0) {
+  const ac = ctx();
+  if (!ac || muted) return;
+  const t0 = ac.currentTime + when;
+  const osc = ac.createOscillator();
+  const g = ac.createGain();
+  osc.type = type; osc.frequency.setValueAtTime(freq, t0);
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(gain, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(g).connect(ac.destination);
+  osc.start(t0); osc.stop(t0 + dur + 0.05);
 }
 
-/** A kick: a short low thump, harder for a harder shot. */
-export function soundKick(power) {
-  const ctx = context();
-  if (!ctx) return;
-  const now = ctx.currentTime;
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = 'sine';
-  osc.frequency.setValueAtTime(160 + 120 * power, now);
-  osc.frequency.exponentialRampToValueAtTime(55, now + 0.12);
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(0.25 + 0.3 * power, now + 0.01);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
-  osc.connect(gain).connect(ctx.destination);
-  osc.start(now);
-  osc.stop(now + 0.16);
+export function playWhistle(long = false) {
+  tone(2350, long ? 0.7 : 0.22, 'square', 0.05);
+  tone(2480, long ? 0.7 : 0.22, 'square', 0.04);
+  if (long) { tone(2350, 0.5, 'square', 0.05, 0.75); tone(2480, 0.5, 'square', 0.04, 0.75); }
 }
 
-/** A goal roar: filtered noise that swells, then a whistle over the top. */
-export function soundCheer() {
-  const ctx = context();
-  if (!ctx) return;
-  const now = ctx.currentTime;
-  const length = Math.floor(ctx.sampleRate * 1.6);
-  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+export function playKick(power = 0.5) {
+  tone(150 + power * 60, 0.09, 'sine', 0.16 + power * 0.14);
+  tone(90, 0.12, 'triangle', 0.12);
+}
+
+export function playBounce() { tone(220, 0.06, 'sine', 0.08); }
+
+export function playCheer() {
+  const ac = ctx();
+  if (!ac || muted) return;
+  const dur = 1.6;
+  const buffer = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
   const data = buffer.getChannelData(0);
-  for (let i = 0; i < length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.value = 900;
-  filter.Q.value = 0.6;
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(0.5, now + 0.15);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.6);
-  source.connect(filter).connect(gain).connect(ctx.destination);
-  source.start(now);
-  soundWhistle(false);
+  for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+  const src = ac.createBufferSource();
+  src.buffer = buffer;
+  const filter = ac.createBiquadFilter();
+  filter.type = 'bandpass'; filter.frequency.value = 900; filter.Q.value = 0.6;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.22, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  src.connect(filter).connect(g).connect(ac.destination);
+  src.start();
+  cheerNodes.push(src);
 }

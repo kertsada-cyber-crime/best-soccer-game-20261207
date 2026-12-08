@@ -1,138 +1,106 @@
-// Ember Cup — keyboard and mouse input. Held keys give a steering direction and
-// charge the pass and shot; one-shot presses (tackle, confirm, pause) are queued
-// as edge flags and taken once by the loop, so a press between two frames is never
-// lost and never counted twice.
+// Ember Cup — input: keyboard and mouse, with edge-triggered presses.
+// One job only: turn raw events into a clean state the game loop reads.
 
-import { PLAYER } from './config.js';
-
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
-
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const PASS = new Set(['KeyJ', 'KeyZ']);
-const SHOOT = new Set(['KeyK', 'KeyX']);
-const SPRINT = new Set(['ShiftLeft', 'ShiftRight']);
-const SLIDE = new Set(['Space']);
-const CONFIRM = new Set(['Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const MUTE = new Set(['KeyM']);
-
-/** A blank command: no movement, no button held, nothing pressed. */
-export function blankCommand() {
-  return {
-    mx: 0, my: 0, sprint: false,
-    passTap: false, passHold: false, passHoldTime: 0,
-    shootHold: false, shootPower: 0, shootRelease: false,
-    slideTap: false, click: null,
-  };
-}
+import { KEYS } from './config.js';
 
 export function createInput(canvas) {
-  const held = new Set();
-  let actions = 0;
-  let passDownAt = -1;
-  let shootDownAt = -1;
-  let slideQueued = false;
-  let click = null;
-  let now = 0;
-
-  function codeOf(event) {
-    return event.code;
-  }
-
-  window.addEventListener('keydown', (event) => {
-    const code = codeOf(event);
-    if (UP.has(code) || DOWN.has(code) || LEFT.has(code) || RIGHT.has(code) ||
-        PASS.has(code) || SHOOT.has(code) || SPRINT.has(code) || SLIDE.has(code) ||
-        CONFIRM.has(code) || PAUSE.has(code) || MUTE.has(code)) {
-      event.preventDefault();
-    }
-    if (event.repeat) return;
-    held.add(code);
-    if (PASS.has(code)) passDownAt = now;
-    if (SHOOT.has(code)) shootDownAt = now;
-    if (SLIDE.has(code)) slideQueued = true;
-    if (CONFIRM.has(code)) actions |= ACTION_CONFIRM;
-    if (PAUSE.has(code)) actions |= ACTION_PAUSE;
-    if (MUTE.has(code)) actions |= ACTION_MUTE;
-  });
-  window.addEventListener('keyup', (event) => {
-    held.delete(codeOf(event));
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    held.clear();
-    passDownAt = -1;
-    shootDownAt = -1;
-  });
-  canvas.addEventListener('pointerdown', (event) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = ((event.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((event.clientY - rect.top) / rect.height) * canvas.height;
-    click = { x, y };
-    actions |= ACTION_CONFIRM;
-  });
-
-  function anyHeld(set) {
-    for (const code of set) if (held.has(code)) return true;
-    return false;
-  }
-
-  return {
-    /** Advance the input clock (seconds); call once per fixed step, before poll(). */
-    tick(dt) {
-      now += dt;
-    },
-
-    /** The command for this step: steering, sprint, pass/shoot edges and any click. */
-    poll() {
-      const cmd = blankCommand();
-      const mx = (anyHeld(RIGHT) ? 1 : 0) - (anyHeld(LEFT) ? 1 : 0);
-      const my = (anyHeld(DOWN) ? 1 : 0) - (anyHeld(UP) ? 1 : 0);
-      const len = Math.hypot(mx, my);
-      if (len > 0) {
-        cmd.mx = mx / len;
-        cmd.my = my / len;
-      }
-      cmd.sprint = anyHeld(SPRINT);
-      const passHeld = anyHeld(PASS);
-      cmd.passHold = passHeld;
-      if (passHeld && passDownAt >= 0) cmd.passHoldTime = now - passDownAt;
-      if (!passHeld && passDownAt >= 0) {
-        cmd.passTap = true;
-        cmd.passHoldTime = now - passDownAt;
-        passDownAt = -1;
-      }
-      const shootHeld = anyHeld(SHOOT);
-      cmd.shootHold = shootHeld;
-      if (shootHeld && shootDownAt >= 0) {
-        cmd.shootPower = Math.min(1, (now - shootDownAt) / PLAYER.shootChargeSeconds);
-      }
-      if (!shootHeld && shootDownAt >= 0) {
-        cmd.shootRelease = true;
-        cmd.shootPower = Math.min(1, (now - shootDownAt) / PLAYER.shootChargeSeconds);
-        shootDownAt = -1;
-      }
-      if (slideQueued) {
-        cmd.slideTap = true;
-        slideQueued = false;
-      }
-      if (click !== null) {
-        cmd.click = click;
-        click = null;
-      }
-      return cmd;
-    },
-
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
+  const input = {
+    up: false, down: false, left: false, right: false,
+    sprint: false, passHeld: false, shootHeld: false,
+    passPressed: false, passReleased: false, passHoldDuration: 0,
+    shootPressed: false, shootReleased: false, shootHoldDuration: 0,
+    slidePressed: false, pausePressed: false, mutePressed: false,
+    startPressed: false, passHoldTime: 0, shootHoldTime: 0,
+    mouseX: 640, mouseY: 360, mousePressed: false, mouseDown: false,
+    clickX: 0, clickY: 0, clicked: false,
   };
+
+  const codeIn = (list, code) => list.includes(code);
+  const key = (e) => {
+    const c = e.code;
+    if (codeIn(KEYS.up, c)) input.up = true;
+    if (codeIn(KEYS.down, c)) input.down = true;
+    if (codeIn(KEYS.left, c)) input.left = true;
+    if (codeIn(KEYS.right, c)) input.right = true;
+    if (codeIn(KEYS.sprint, c)) input.sprint = true;
+    if (codeIn(KEYS.pass, c)) { if (!input.passHeld) input.passPressed = true; input.passHeld = true; }
+    if (codeIn(KEYS.shoot, c)) { if (!input.shootHeld) input.shootPressed = true; input.shootHeld = true; }
+    if (codeIn(KEYS.slide, c)) input.slidePressed = true;
+    if (codeIn(KEYS.pause, c)) input.pausePressed = true;
+    if (codeIn(KEYS.mute, c)) input.mutePressed = true;
+    if (codeIn(KEYS.start, c)) input.startPressed = true;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(c)) e.preventDefault();
+  };
+  const keyup = (e) => {
+    const c = e.code;
+    if (codeIn(KEYS.up, c)) input.up = false;
+    if (codeIn(KEYS.down, c)) input.down = false;
+    if (codeIn(KEYS.left, c)) input.left = false;
+    if (codeIn(KEYS.right, c)) input.right = false;
+    if (codeIn(KEYS.sprint, c)) input.sprint = false;
+    if (codeIn(KEYS.pass, c)) {
+      if (input.passHeld) input.passReleased = true;
+      input.passHoldDuration = input.passHoldTime;
+      input.passHeld = false;
+    }
+    if (codeIn(KEYS.shoot, c)) {
+      if (input.shootHeld) input.shootReleased = true;
+      input.shootHoldDuration = input.shootHoldTime;
+      input.shootHeld = false;
+    }
+  };
+
+  const toGame = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - r.left) / r.width) * 1280,
+      y: ((e.clientY - r.top) / r.height) * 720,
+    };
+  };
+  const mouseMove = (e) => {
+    const p = toGame(e);
+    input.mouseX = p.x; input.mouseY = p.y;
+  };
+  const mouseDown = (e) => {
+    const p = toGame(e);
+    input.mouseX = p.x; input.mouseY = p.y;
+    input.mouseDown = true; input.mousePressed = true;
+    input.clickX = p.x; input.clickY = p.y; input.clicked = true;
+  };
+  const mouseUp = () => { input.mouseDown = false; };
+
+  window.addEventListener('keydown', key);
+  window.addEventListener('keyup', keyup);
+  canvas.addEventListener('mousemove', mouseMove);
+  canvas.addEventListener('mousedown', mouseDown);
+  window.addEventListener('mouseup', mouseUp);
+  return input;
+}
+
+// Held-button timers advance here; call once per frame with dt.
+export function tickInput(input, dt) {
+  if (input.passHeld) input.passHoldTime += dt; else input.passHoldTime = 0;
+  if (input.shootHeld) input.shootHoldTime += dt; else input.shootHoldTime = 0;
+}
+
+// Edge flags live for exactly one frame; call after the loop reads them.
+export function clearEdges(input) {
+  input.passPressed = false; input.passReleased = false;
+  input.shootPressed = false;
+  input.shootReleased = false; input.slidePressed = false;
+  input.pausePressed = false; input.mutePressed = false;
+  input.startPressed = false; input.mousePressed = false; input.clicked = false;
+}
+
+export function moveVector(input) {
+  const x = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  const y = (input.down ? 1 : 0) - (input.up ? 1 : 0);
+  const len = Math.hypot(x, y);
+  return len > 0 ? { x: x / len, y: y / len } : { x: 0, y: 0 };
+}
+
+// The direction the controlled player is trying to move (for pass aim).
+export function aimAngle(input, fallback) {
+  const v = moveVector(input);
+  return (v.x !== 0 || v.y !== 0) ? Math.atan2(v.y, v.x) : fallback;
 }
