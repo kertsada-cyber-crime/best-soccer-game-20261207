@@ -1,10 +1,16 @@
 // Ember Cup — the crowd in the stands and every sound the game makes.
-// The crowd is a field of dots that sways, jumps and waves when a goal goes in;
-// the sounds are all synthesised with WebAudio, so the game loads no audio file.
+// The crowd is a field of little supporters — a shirt-coloured body with a
+// head, each a slightly different size — who sway, jump and roll a Mexican
+// wave down the stand when a goal goes in; the sounds are all synthesised
+// with WebAudio, so the game loads no audio file.
 
 import { createRng } from './config.js';
 
-/** Build the crowd: one dot per seat, with a seat position and a personal phase. */
+/** Shirt colours the crowd wears, and the skin tones of their heads. */
+export const CROWD_SHIRTS = ['#e8e4d8', '#d94f3d', '#2f7fe0', '#f2c94c', '#7ec850', '#e88bb0', '#8b93a3'];
+export const CROWD_SKINS = ['#f0c8a0', '#e0ac69', '#c68642', '#8d5524', '#f5d0a9'];
+
+/** Build the crowd: one supporter per seat, with a seat position, a personal phase and size. */
 export function createCrowd(seed, seats) {
   const rng = createRng(seed);
   const fans = seats.map((seat) => ({
@@ -12,6 +18,8 @@ export function createCrowd(seed, seats) {
     y: seat.y,
     phase: rng() * Math.PI * 2,
     hue: rng(),
+    skin: rng(),
+    size: 0.85 + rng() * 0.5,
     jump: 0,
   }));
   return {
@@ -25,7 +33,7 @@ export function createCrowd(seed, seats) {
   };
 }
 
-/** Lay seats out in the stands ringing the pitch. */
+/** Lay seats out in the stands ringing the pitch, in stepped rows. */
 export function standSeats(pitch, view) {
   const seats = [];
   const gap = 17;

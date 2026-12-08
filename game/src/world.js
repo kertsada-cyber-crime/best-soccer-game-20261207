@@ -1,12 +1,17 @@
 // Ember Cup — the match itself: teams, the clock, kickoffs, goals, halves and
 // full-time, plus passing, shooting, tackling and the ball changing hands.
 // Rendering, crowd and sound live elsewhere; this file only decides what happens.
+//
+// Attack direction is the one fact every goal-line decision hangs on: home
+// attacks right in the first half (homeAttack = +1) and left in the second
+// (homeAttack = -1), and away always attacks the opposite goal. A goal belongs
+// to whichever team attacks the goal the ball entered — never to a fixed side.
 
 import {
   BALL, BREAK_SECONDS, CELEBRATE_SECONDS, CLUBS, FORMATION, FULL_SECONDS,
   GOAL, HALF_SECONDS, PITCH, PITCH_CX, PITCH_CY, PLAYER, createRng,
 } from './config.js';
-import { bounceOffPosts, clampToPitch, insideMouth, stepBall } from './physics.js';
+import { bounceOffPosts, clampToPitch, stepBall } from './physics.js';
 import { aiCommand } from './ai.js';
 
 export const EVENT_GOAL = 1;
@@ -41,7 +46,6 @@ export function createWorld(seed) {
     controlled: null,
     goalTeam: null,
     deadball: null,
-    kicks: 0,
     shots: 0,
   };
   for (const team of ['home', 'away']) {
@@ -77,7 +81,28 @@ export function formationSpot(world, player) {
   };
 }
 
-/** Put both teams on their formation spots for a kickoff to `team`. */
+/** Which way a team attacks: +1 toward the right goal, -1 toward the left. */
+export function attackDir(world, team) {
+  return team === 'home' ? world.homeAttack : -world.homeAttack;
+}
+
+/** The team attacking the goal on the given side: 'left' or 'right'. */
+export function teamAttackingGoal(world, side) {
+  const homeAttacksSide = (side === 'left') === (world.homeAttack < 0);
+  return homeAttacksSide ? 'home' : 'away';
+}
+
+/** The team defending the goal on the given side: 'left' or 'right'. */
+export function teamDefendingGoal(world, side) {
+  return teamAttackingGoal(world, side) === 'home' ? 'away' : 'home';
+}
+
+/**
+ * Put both teams on their formation spots for a kickoff to `team`.
+ * The taker stands right beside the ball and already owns it, and their home
+ * spot is that kickoff spot — so the kickoff walk-in never drags them away
+ * from the ball before play starts. Their partner drops just behind.
+ */
 export function placeForKickoff(world, team) {
   for (const player of world.players) {
     const spot = formationSpot(world, player);
@@ -92,13 +117,21 @@ export function placeForKickoff(world, team) {
     player.slideCd = 0;
     player.stumble = 0;
   }
-  // The kickoff taker stands beside the ball; their partner drops just behind.
   const taker = world.players.find((p) => p.team === team && p.role === 'FW');
   const partner = world.players.find((p) => p.team === team && p.role === 'MF');
-  taker.x = PITCH_CX + (team === 'home' ? -22 : 22);
+  const dir = attackDir(world, team);
+  taker.x = PITCH_CX - dir * 24;
   taker.y = PITCH_CY;
-  partner.x = PITCH_CX + (team === 'home' ? -70 : 70);
+  taker.hx = taker.x;
+  taker.hy = taker.y;
+  taker.faceX = dir;
+  taker.faceY = 0;
+  partner.x = PITCH_CX - dir * 72;
   partner.y = PITCH_CY;
+  partner.hx = partner.x;
+  partner.hy = partner.y;
+  partner.faceX = dir;
+  partner.faceY = 0;
   const ball = world.ball;
   ball.x = PITCH_CX;
   ball.y = PITCH_CY;
@@ -106,7 +139,7 @@ export function placeForKickoff(world, team) {
   ball.vx = 0;
   ball.vy = 0;
   ball.vz = 0;
-  ball.owner = null;
+  ball.owner = taker;
   ball.lastTouch = taker;
   world.phase = PHASE_KICKOFF;
   world.phaseT = 1.4;
@@ -135,24 +168,16 @@ export function pickControlled(world) {
 
 /** The goal a team attacks: its x edge and the centre of its mouth. */
 export function attackedGoal(world, team) {
-  const attack = team === 'home' ? world.homeAttack : -world.homeAttack;
+  const attack = attackDir(world, team);
   const x = attack > 0 ? PITCH.x + PITCH.w : PITCH.x;
   return { x, y: PITCH_CY, dir: attack };
 }
 
 /** The goal a team defends: its x edge and the centre of its mouth. */
 export function defendedGoal(world, team) {
-  const attack = team === 'home' ? world.homeAttack : -world.homeAttack;
+  const attack = attackDir(world, team);
   const x = attack > 0 ? PITCH.x : PITCH.x + PITCH.w;
   return { x, y: PITCH_CY, dir: -attack };
-}
-
-function teamOf(player) {
-  return player.team;
-}
-
-function opponents(world, team) {
-  return world.players.filter((p) => p.team !== team);
 }
 
 function teammates(world, player) {
@@ -241,7 +266,11 @@ function actControlled(world, player, cmd, dt) {
   }
   if (cmd.shootRelease && hasBall) {
     const goal = attackedGoal(world, player.team);
-    const aimY = goal.y + (cmd.my !== 0 ? cmd.my * 44 : (world.rng() - 0.5) * 60);
+    // Aim for the corners: holding up or down while shooting picks a side
+    // (±55), and with no direction the shot picks a side at random — the
+    // same spread the AI shoots with. Aiming at the keeper's chest (±18)
+    // was nearly always saved, so the controlled shooter could never score.
+    const aimY = goal.y + (cmd.my !== 0 ? cmd.my * 55 : (world.rng() - 0.5) * 110);
     events |= shootBall(world, player, goal.x, aimY, Math.max(0.25, cmd.shootPower));
     return events;
   }
@@ -261,14 +290,19 @@ function movePlayer(world, player, cmd, dt) {
   } else if (player.stumble <= 0) {
     const wantSprint = cmd.sprint && player.stamina > 1 && (cmd.mx !== 0 || cmd.my !== 0);
     sprinting = wantSprint;
-    speed = cmd.burst ? 340 : hasBall
+    speed = cmd.burst ? 380 : hasBall
       ? (wantSprint ? PLAYER.withBallSprint : PLAYER.withBall)
       : (wantSprint ? PLAYER.sprint : PLAYER.walk);
     if (wantSprint) player.stamina = Math.max(0, player.stamina - PLAYER.staminaDrain * dt);
     else player.stamina = Math.min(PLAYER.staminaMax, player.stamina + (cmd.mx === 0 && cmd.my === 0 ? PLAYER.staminaRegenIdle : PLAYER.staminaRegen) * dt);
     const targetVx = cmd.mx * speed;
     const targetVy = cmd.my * speed;
-    const blend = Math.min(1, PLAYER.accel * dt / 220);
+    // A dive explodes off the line: it ramps up in a couple of steps, while
+    // ordinary running eases in. Without the fast ramp the keeper arrived a
+    // step too late on every corner shot once goals counted at the line.
+    const blend = cmd.burst
+      ? Math.min(1, PLAYER.accel * dt / 120)
+      : Math.min(1, PLAYER.accel * dt / 220);
     player.vx += (targetVx - player.vx) * blend;
     player.vy += (targetVy - player.vy) * blend;
     if (cmd.mx !== 0 || cmd.my !== 0) {
@@ -279,9 +313,8 @@ function movePlayer(world, player, cmd, dt) {
   player.sprinting = sprinting;
   player.x += player.vx * dt;
   player.y += player.vy * dt;
-  const margin = 0;
-  player.x = Math.min(PITCH.x + PITCH.w + margin, Math.max(PITCH.x - margin, player.x));
-  player.y = Math.min(PITCH.y + PITCH.h + margin, Math.max(PITCH.y - margin, player.y));
+  player.x = Math.min(PITCH.x + PITCH.w, Math.max(PITCH.x, player.x));
+  player.y = Math.min(PITCH.y + PITCH.h, Math.max(PITCH.y, player.y));
 }
 
 /** A sliding player who reaches the carrier wins the ball loose. */
@@ -333,6 +366,12 @@ function resolveTraps(world) {
   }
   if (!best) return 0;
   ball.owner = best;
+  // The ball is carried ahead of its owner from the moment it is trapped:
+  // without this it sat on the trap spot, a few pixels from the keeper, and
+  // the keeper's next distribution pass was re-trapped — and parried — by
+  // himself, pinballing the ball around his own box.
+  ball.x = best.x + best.faceX * (PLAYER.radius + BALL.radius + 2);
+  ball.y = best.y + best.faceY * (PLAYER.radius + BALL.radius + 2);
   ball.vx = 0;
   ball.vy = 0;
   ball.vz = 0;
@@ -341,40 +380,39 @@ function resolveTraps(world) {
   return 0;
 }
 
-/** Goals, throw-ins, goal kicks and corners off the ball's position. Returns events. */
+/**
+ * Goals, throw-ins, goal kicks and corners off the ball's position. Returns events.
+ *
+ * The decision is made the moment the ball's centre crosses a goal line — the
+ * laws judge it there, not 26 pixels later, when a shot over the bar may
+ * already have dipped back under it. A ball that crosses inside the mouth
+ * and under the bar is a goal, scored by whichever team attacks that goal
+ * this half; a ball that crosses anywhere else (outside the mouth, or over
+ * the bar) is dead at once, and the restart follows the last touch: the
+ * defending team's touch means a corner to the attackers, the attackers'
+ * touch means a goal kick. The ball is never bounced back off the line.
+ */
 function resolveBoundaries(world) {
   const ball = world.ball;
   if (ball.owner) return 0;
-  const cy = PITCH_CY;
-  const mouthTop = cy - GOAL.mouth / 2;
-  const mouthBottom = cy + GOAL.mouth / 2;
+  const mouthTop = PITCH_CY - GOAL.mouth / 2;
+  const mouthBottom = PITCH_CY + GOAL.mouth / 2;
   // Across a goal line.
-  if (ball.x < PITCH.x - GOAL.depth || ball.x > PITCH.x + PITCH.w + GOAL.depth) {
-    if (ball.y > mouthTop && ball.y < mouthBottom && ball.z < GOAL.bar) {
-      const scorer = ball.x < PITCH.x ? 'away' : 'home';
-      return scoreGoal(world, scorer);
-    }
-    // Behind the line but outside the mouth: the ball is dead.
-    const behindLeft = ball.x < PITCH.x;
-    const lastTeam = ball.lastTouch ? ball.lastTouch.team : 'home';
-    const defending = behindLeft ? 'home' : 'away';
-    const corner = lastTeam === defending;
-    return restartDeadBall(world, corner ? 'corner' : 'goalkick', behindLeft, lastTeam);
-  }
   if (ball.x < PITCH.x || ball.x > PITCH.x + PITCH.w) {
-    // Inside the net's side walling: bounce back unless it is in the mouth.
-    if (!(ball.y > mouthTop && ball.y < mouthBottom && ball.z < GOAL.bar)) {
-      if (ball.x < PITCH.x) ball.x = PITCH.x;
-      else ball.x = PITCH.x + PITCH.w;
-      ball.vx = -ball.vx * 0.55;
-    }
+    const side = ball.x < PITCH.x ? 'left' : 'right';
+    const inMouth = ball.y > mouthTop && ball.y < mouthBottom && ball.z < GOAL.bar;
+    if (inMouth) return scoreGoal(world, teamAttackingGoal(world, side));
+    const defending = teamDefendingGoal(world, side);
+    const lastTeam = ball.lastTouch ? ball.lastTouch.team : defending;
+    const corner = lastTeam === defending;
+    return restartDeadBall(world, corner ? 'corner' : 'goalkick', side, lastTeam);
   }
   // Across a touchline: a throw-in to the other team.
   if (ball.y < PITCH.y || ball.y > PITCH.y + PITCH.h) {
     const lastTeam = ball.lastTouch ? ball.lastTouch.team : 'home';
     const takerTeam = lastTeam === 'home' ? 'away' : 'home';
     const spot = clampToPitch(ball.x, ball.y < PITCH.y ? PITCH.y + 24 : PITCH.y + PITCH.h - 24, 24);
-    return restartDeadBall(world, 'throwin', false, takerTeam, spot);
+    return restartDeadBall(world, 'throwin', null, takerTeam, spot);
   }
   return 0;
 }
@@ -390,8 +428,9 @@ function scoreGoal(world, scorer) {
   return EVENT_GOAL;
 }
 
-function restartDeadBall(world, kind, behindLeft, team, spot) {
+function restartDeadBall(world, kind, side, team, spot) {
   const ball = world.ball;
+  const behindLeft = side === 'left';
   let place;
   if (kind === 'throwin') {
     place = spot;
@@ -401,11 +440,15 @@ function restartDeadBall(world, kind, behindLeft, team, spot) {
       y: ball.y < PITCH_CY ? PITCH.y + 18 : PITCH.y + PITCH.h - 18,
     };
   } else {
-    // Goal kick: just outside the defending team's penalty area.
+    // Goal kick: just outside the defending team's penalty area, on their own end.
     const gx = behindLeft ? PITCH.x + 150 : PITCH.x + PITCH.w - 150;
     place = { x: gx, y: PITCH_CY + (world.rng() - 0.5) * 120 };
   }
-  const takerTeam = kind === 'goalkick' ? (behindLeft ? 'home' : 'away') : team;
+  // Who takes it: the throw-in team (passed in), the team attacking that
+  // goal for a corner, or the team defending it for a goal kick.
+  const takerTeam = kind === 'throwin' ? team
+    : kind === 'corner' ? teamAttackingGoal(world, side)
+    : teamDefendingGoal(world, side);
   const taker = world.players
     .filter((p) => p.team === takerTeam && p.role !== 'GK')
     .sort((a, b) => Math.hypot(a.x - place.x, a.y - place.y) - Math.hypot(b.x - place.x, b.y - place.y))[0];
@@ -531,13 +574,33 @@ export function stepWorld(world, cmd, dt) {
     for (const player of world.players) {
       if (player.role === 'GK') continue;
       // A loose ball is pushed, never swallowed, by a player standing in its way.
+      // A driven ball that runs into a defender is blocked instead: the block
+      // kills its pace (and the touch is his), but it does NOT reflect it —
+      // a reflection wrong-footed the keeper on every shot and turned the game
+      // into a goal-fest. A blocked ball drops loose in front of the defender,
+      // so a block that trickles out behind his own goal is a corner.
       if (ball.z <= 18) {
         const dx = ball.x - player.x;
         const dy = ball.y - player.y;
         const dist = Math.hypot(dx, dy);
         if (dist < BALL.radius + player.radius && dist > 0.001) {
-          ball.x = player.x + (dx / dist) * (BALL.radius + player.radius);
-          ball.y = player.y + (dy / dist) * (BALL.radius + player.radius);
+          const speed = Math.hypot(ball.vx, ball.vy);
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const closing = ball.vx * nx + ball.vy * ny;
+          // Only a ball in the air (a shot, never a ground pass) is blocked:
+          // damping every pass that clipped a player choked the passing game
+          // and sprayed the ball out for throw-ins.
+          if (ball.vz > 0 && speed > 420 && closing < 0) {
+            ball.vx *= 0.45;
+            ball.vy *= 0.45;
+            ball.vx += -ny * (world.rng() - 0.5) * 120;
+            ball.vy += nx * (world.rng() - 0.5) * 120;
+            ball.vz = 30;
+            ball.lastTouch = player;
+          }
+          ball.x = player.x + nx * (BALL.radius + player.radius);
+          ball.y = player.y + ny * (BALL.radius + player.radius);
         }
       }
     }
@@ -554,7 +617,6 @@ export function startMatch(world) {
   world.score = { home: 0, away: 0 };
   world.homeAttack = 1;
   world.goalTeam = null;
-  world.kicks = 0;
   world.shots = 0;
   placeForKickoff(world, 'home');
 }

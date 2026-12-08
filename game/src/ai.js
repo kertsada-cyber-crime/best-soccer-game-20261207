@@ -2,6 +2,10 @@
 // hold their shape and offer for a pass, opponents who press, mark and shoot, and
 // keepers who guard their line and dive at shots. Each returns a command in the
 // same shape the keyboard produces, so the world never knows who is driving.
+//
+// A carrier who shoots aims at a corner of the goal (full up or down): aiming
+// at the keeper's chest was saved almost every time, so the controlled shooter
+// — whose shots go through the same carrier brain — could never score.
 
 import { GOAL, PITCH, PITCH_CX, PITCH_CY, PLAYER } from './config.js';
 import { blankCommand } from './input.js';
@@ -60,10 +64,19 @@ function keeperCommand(world, keeper) {
     return cmd;
   }
   if (flyingAtGoal && ball.owner === null) {
-    // Dive: race the ball's path to the goal line, guessing the height a little wrong.
+    // Dive: race the ball's path to the goal line, committing to one guess.
+    // The guess is drawn once per shot and then held: re-drawing it every
+    // step let the errors average out and the keeper saved everything.
+    // The dive target sits ON the line: aiming 10 px behind it made the keeper
+    // slow down as he approached the line (he is clamped to the pitch) and
+    // arrive a step too late on every shot once goals counted at the line.
+    if (keeper.diveKey !== world.shots) {
+      keeper.diveKey = world.shots;
+      keeper.diveErr = (world.rng() - 0.5) * 50;
+    }
     const t = Math.max(0, (goal.x - ball.x) / (ball.vx || 1));
-    const iy = ball.y + ball.vy * Math.min(t, 0.6) + (world.rng() - 0.5) * 50;
-    const dive = seek(keeper, goal.x + goal.dir * 10, iy, true);
+    const iy = ball.y + ball.vy * Math.min(t, 0.6) + keeper.diveErr;
+    const dive = seek(keeper, goal.x, iy, true);
     dive.burst = true;
     return dive;
   }
@@ -81,10 +94,11 @@ function carrierCommand(world, carrier) {
     .sort((a, b) => dist(a, carrier) - dist(b, carrier))[0];
   const pressure = nearestFoe ? dist(nearestFoe, carrier) : 999;
   if (goalDist < PLAYER.shootRange - 20 && pressure > 55) {
-    // In range with room: shoot, power by distance.
+    // In range with room: shoot at a corner, power by distance.
+    // Full up/down aims at the far corner of the goal.
     cmd.shootRelease = true;
     cmd.shootPower = Math.min(1, 0.35 + (goalDist / PLAYER.shootRange) * 0.6);
-    cmd.my = carrier.y < PITCH_CY ? -0.4 : 0.4;
+    cmd.my = carrier.y < PITCH_CY ? -1 : 1;
     return cmd;
   }
   if (pressure < 34) {
@@ -166,11 +180,6 @@ export function aiCommand(world, player, dt) {
   const gx = goal.x + (spot.x - goal.x) * 0.55;
   const gy = goal.y + (spot.y - goal.y) * 0.55 + (ball.y - PITCH_CY) * 0.25;
   return seek(player, gx, gy, false);
-}
-
-/** The post the keeper guards, for the renderer. */
-export function keeperPost(world, team) {
-  return defendedGoal(world, team);
 }
 
 export { GOAL };

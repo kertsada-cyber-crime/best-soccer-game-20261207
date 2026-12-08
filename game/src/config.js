@@ -15,9 +15,16 @@ export const PITCH_CY = PITCH.y + PITCH.h / 2;
 /** Goal mouth height, how far the net sticks out, post radius, crossbar height (ball z). */
 export const GOAL = { mouth: 132, depth: 26, post: 5, bar: 42 };
 
-/** One half lasts this many real seconds; the clock shows one game minute per real second. */
+/**
+ * One half lasts this many real seconds. The match clock runs at half speed:
+ * one real second is half a game minute, so a 90-real-second half shows
+ * 00:00–45:00, the second half 45:00–90:00, and full-time reads 90:00 —
+ * the same shape as a real 90-minute match.
+ */
 export const HALF_SECONDS = 90;
 export const FULL_SECONDS = HALF_SECONDS * 2;
+/** Game minutes shown per real second of play. */
+export const MINUTES_PER_SECOND = 45 / HALF_SECONDS;
 
 /** How long the goal celebration and the half-time break last, in real seconds. */
 export const CELEBRATE_SECONDS = 3;
@@ -65,7 +72,7 @@ export const PLAYER = {
 };
 
 export const BALL = {
-  radius: 7,
+  radius: 9,
   friction: 1.1,
   airDrag: 0.25,
   gravity: 950,
@@ -105,15 +112,19 @@ export function createRng(seed) {
   };
 }
 
-/** Format a game clock: elapsed real seconds become minutes, 1 second = 1 minute. */
+/**
+ * Format the match clock. `elapsedSeconds` is real seconds of play; the clock
+ * shows game minutes at half speed, so 90 real seconds read 45:00, 180 read
+ * 90:00, and a second-half moment such as 134.8 real seconds reads 67:23.
+ */
 export function formatClock(elapsedSeconds) {
-  const total = Math.max(0, Math.min(FULL_SECONDS, elapsedSeconds));
-  const minutes = Math.floor(total);
-  const seconds = Math.floor((total - minutes) * 60);
+  const totalMinutes = Math.max(0, Math.min(FULL_SECONDS, elapsedSeconds)) * MINUTES_PER_SECOND;
+  const minutes = Math.floor(totalMinutes);
+  const seconds = Math.floor((totalMinutes - minutes) * 60);
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 /** Game minutes shown as a plain number, e.g. 67 for the 67th minute. */
 export function clockMinutes(elapsedSeconds) {
-  return Math.floor(Math.max(0, Math.min(FULL_SECONDS, elapsedSeconds)));
+  return Math.floor(Math.max(0, Math.min(FULL_SECONDS, elapsedSeconds)) * MINUTES_PER_SECOND);
 }

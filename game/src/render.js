@@ -1,10 +1,16 @@
 // Ember Cup — everything the eye sees: the stands and crowd, the striped pitch
 // with its markings and goals, the players and the ball with its shadow, and the
 // scoreboard, clock, power bar and banners. It only paints; it never decides.
+//
+// Players are drawn as little footballers, not numbered dots: boots, a shirt
+// with a number, and a head turned toward the way they face, so a still frame
+// still reads as a team. The ball is big, outlined and patched, and its shadow
+// stays glued to it even when it flies.
 
 import {
-  CLUBS, FONT, GOAL, PALETTE, PITCH, PITCH_CX, PITCH_CY, VIEW, formatClock,
+  BALL, CLUBS, FONT, GOAL, PALETTE, PITCH, PITCH_CX, PITCH_CY, VIEW, formatClock,
 } from './config.js';
+import { CROWD_SHIRTS, CROWD_SKINS } from './crowd.js';
 import { clubName, clubShort, halfLabel } from './world.js';
 
 export const SCREEN_TITLE = 'title';
@@ -13,8 +19,6 @@ export const SCREEN_GOAL = 'goal';
 export const SCREEN_HALFTIME = 'halftime';
 export const SCREEN_FULLTIME = 'fulltime';
 export const SCREEN_PAUSED = 'paused';
-
-const CROWD_COLOURS = ['#e8e4d8', '#d94f3d', '#2f7fe0', '#f2c94c', '#7ec850', '#e88bb0', '#8b93a3'];
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -34,11 +38,22 @@ export function createRenderer(canvas) {
   function drawStands(crowd) {
     ctx.fillStyle = PALETTE.surround;
     ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    // Stepped tiers: each row of seats sits on its own band, so the stands
+    // read as rows of people instead of a flat field of dots.
     ctx.fillStyle = PALETTE.stand;
     ctx.fillRect(0, 0, VIEW.width, PITCH.y - 8);
     ctx.fillRect(0, PITCH.y + PITCH.h + 8, VIEW.width, VIEW.height - PITCH.y - PITCH.h - 8);
     ctx.fillRect(0, PITCH.y - 8, PITCH.x - 8, PITCH.h + 16);
     ctx.fillRect(PITCH.x + PITCH.w + 8, PITCH.y - 8, VIEW.width - PITCH.x - PITCH.w - 8, PITCH.h + 16);
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    for (const y of [30, 50, 70, 90]) ctx.fillRect(0, y - 8, VIEW.width, 10);
+    for (const y of [VIEW.height - 70, VIEW.height - 50, VIEW.height - 30, VIEW.height - 10]) {
+      ctx.fillRect(0, y - 8, VIEW.width, 10);
+    }
+    for (const x of [30, 50, 70]) {
+      ctx.fillRect(x - 8, PITCH.y - 8, 10, PITCH.h + 16);
+      ctx.fillRect(VIEW.width - x - 2, PITCH.y - 8, 10, PITCH.h + 16);
+    }
     ctx.strokeStyle = PALETTE.standEdge;
     ctx.lineWidth = 2;
     ctx.strokeRect(0.5, 0.5, VIEW.width - 1, PITCH.y - 9);
@@ -46,12 +61,21 @@ export function createRenderer(canvas) {
     if (!crowd) return;
     for (const fan of crowd.fans) {
       const wave = crowd.waveT > 0 && Math.abs(fan.x - crowd.waveX) < 70
-        ? -9 * Math.sin((Math.PI * (fan.x - crowd.waveX + 70)) / 140)
+        ? -16 * Math.sin((Math.PI * (fan.x - crowd.waveX + 70)) / 140)
         : 0;
-      const bounce = crowd.excitement * Math.abs(Math.sin(crowd.time * 5 + fan.phase)) * 4;
-      ctx.fillStyle = CROWD_COLOURS[Math.floor(fan.hue * CROWD_COLOURS.length)];
+      const bounce = crowd.excitement * Math.abs(Math.sin(crowd.time * 5 + fan.phase)) * 5;
+      const lift = bounce - wave;
+      const s = fan.size;
+      const fx = fan.x;
+      const fy = fan.y - lift;
+      // Body: a shirt-coloured torso; head: a skin-toned dot above it.
+      ctx.fillStyle = CROWD_SHIRTS[Math.floor(fan.hue * CROWD_SHIRTS.length)];
       ctx.beginPath();
-      ctx.arc(fan.x, fan.y - bounce + wave, 4.4, 0, Math.PI * 2);
+      ctx.ellipse(fx, fy, 3.6 * s, 3.2 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = CROWD_SKINS[Math.floor(fan.skin * CROWD_SKINS.length)];
+      ctx.beginPath();
+      ctx.arc(fx, fy - 4.6 * s, 2.5 * s, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -134,35 +158,52 @@ export function createRenderer(canvas) {
   function drawPlayer(player) {
     const club = CLUBS[player.team];
     const shirt = player.role === 'GK' ? club.keeper : club.colour;
+    const speed = Math.hypot(player.vx, player.vy);
+    const fl = Math.hypot(player.faceX, player.faceY) || 1;
+    const fx = player.faceX / fl;
+    const fy = player.faceY / fl;
+    const px = -fy;
+    const py = fx;
+    // Ground shadow, glued under the feet.
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(player.x + 2, player.y + 5, 13, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
     if (player.slideT > 0) {
-      // A sliding player stretches low along the ground.
+      // A sliding player stretches low along the ground, boots first.
       ctx.save();
       ctx.translate(player.x, player.y);
-      ctx.rotate(Math.atan2(player.faceY, player.faceX));
+      ctx.rotate(Math.atan2(fy, fx));
       ctx.fillStyle = shirt;
       ctx.beginPath();
       ctx.ellipse(0, 0, 20, 9, 0, 0, Math.PI * 2);
       ctx.fill();
+      ctx.fillStyle = '#22282e';
+      ctx.beginPath();
+      ctx.ellipse(19, -4, 5, 3, 0, 0, Math.PI * 2);
+      ctx.ellipse(19, 4, 5, 3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f0c8a0';
+      ctx.beginPath();
+      ctx.arc(-14, 0, 5, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
       return;
     }
-    if (player.controlled) {
-      ctx.strokeStyle = '#ffd94d';
-      ctx.lineWidth = 3;
+    // Boots: two dark feet stepping either side of the facing line; they
+    // alternate as the player runs, so motion reads in a still frame.
+    const stride = speed > 30 ? Math.sin((player.x + player.y) * 0.09) * 4 : 0;
+    ctx.fillStyle = '#22282e';
+    for (const side of [-1, 1]) {
       ctx.beginPath();
-      ctx.arc(player.x, player.y, 20, 0, Math.PI * 2);
-      ctx.stroke();
-      // Stamina bar over the controlled player.
-      const w = 38;
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      ctx.fillRect(player.x - w / 2, player.y - 32, w, 5);
-      ctx.fillStyle = player.stamina > 30 ? '#7ec850' : '#e5534b';
-      ctx.fillRect(player.x - w / 2 + 1, player.y - 31, (w - 2) * (player.stamina / 100), 3);
+      ctx.ellipse(
+        player.x + px * side * 6 - fx * 2 + fx * stride * side,
+        player.y + py * side * 6 - fy * 2 + fy * stride * side,
+        4.5, 3.2, Math.atan2(fy, fx), 0, Math.PI * 2,
+      );
+      ctx.fill();
     }
-    ctx.fillStyle = 'rgba(0,0,0,0.3)';
-    ctx.beginPath();
-    ctx.ellipse(player.x + 2, player.y + 4, 13, 6, 0, 0, Math.PI * 2);
-    ctx.fill();
+    // Shirt: a body in club colours with a trim ring.
     ctx.fillStyle = shirt;
     ctx.beginPath();
     ctx.arc(player.x, player.y, 13, 0, Math.PI * 2);
@@ -172,35 +213,76 @@ export function createRenderer(canvas) {
     ctx.beginPath();
     ctx.arc(player.x, player.y, 13, 0, Math.PI * 2);
     ctx.stroke();
+    // Head: skin-toned, pushed toward the facing direction so the player
+    // visibly looks where they are going; hair on the back of the head.
+    ctx.fillStyle = '#f0c8a0';
+    ctx.beginPath();
+    ctx.arc(player.x + fx * 6, player.y + fy * 6, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3a2a1a';
+    ctx.beginPath();
+    ctx.arc(player.x + fx * 6 - fx * 2.5, player.y + fy * 6 - fy * 2.5, 4.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f0c8a0';
+    ctx.beginPath();
+    ctx.arc(player.x + fx * 6 + fx * 1.5, player.y + fy * 6 + fy * 1.5, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    // Shirt number, set back from the head so it stays readable.
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 12px ' + FONT;
+    ctx.font = 'bold 11px ' + FONT;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(String(player.num), player.x, player.y + 0.5);
+    ctx.fillText(String(player.num), player.x - fx * 3, player.y - fy * 3 + 0.5);
+    if (player.controlled) {
+      // The controlled player wears a gold ring; stamina rides on the ring
+      // itself as a green-to-red arc, so nothing floats above the player.
+      ctx.strokeStyle = '#ffd94d';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(player.x, player.y, 20, 0, Math.PI * 2);
+      ctx.stroke();
+      const frac = player.stamina / 100;
+      if (player.sprinting || frac < 0.995) {
+        ctx.strokeStyle = frac > 0.3 ? '#7ec850' : '#e5534b';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(player.x, player.y, 16.5, -Math.PI / 2, -Math.PI / 2 + frac * Math.PI * 2);
+        ctx.stroke();
+      }
+    }
   }
 
   function drawBall(ball) {
-    const lift = ball.z * 0.85;
-    const shadowScale = Math.max(0.45, 1 - ball.z / 220);
+    const r = BALL.radius;
+    // The ball never lifts far off its shadow: a short hop reads as a chip,
+    // and the shadow stays visibly attached to the ball.
+    const lift = ball.z * 0.55;
+    const shadowScale = Math.max(0.5, 1 - ball.z / 260);
     ctx.fillStyle = PALETTE.shadow;
     ctx.beginPath();
-    ctx.ellipse(ball.x, ball.y + 3, 8 * shadowScale, 3.5 * shadowScale, 0, 0, Math.PI * 2);
+    ctx.ellipse(ball.x, ball.y + 3 - lift * 0.3, r * 1.05 * shadowScale, r * 0.45 * shadowScale, 0, 0, Math.PI * 2);
     ctx.fill();
+    const bx = ball.x;
+    const by = ball.y - lift;
     ctx.fillStyle = PALETTE.ball;
     ctx.beginPath();
-    ctx.arc(ball.x, ball.y - lift, 7, 0, Math.PI * 2);
+    ctx.arc(bx, by, r, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#22282e';
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = '#1d2126';
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(ball.x, ball.y - lift, 7, 0, Math.PI * 2);
+    ctx.arc(bx, by, r, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.fillStyle = '#22282e';
+    // Classic patches: a dark pentagon in the middle, two small ones at the edge.
+    ctx.fillStyle = '#1d2126';
     ctx.beginPath();
-    ctx.arc(ball.x - 1.5, ball.y - lift - 1, 2.4, 0, Math.PI * 2);
+    ctx.arc(bx - 1, by - 1, r * 0.32, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
-    ctx.arc(ball.x + 3.5, ball.y - lift + 2.5, 1.6, 0, Math.PI * 2);
+    ctx.arc(bx + r * 0.62, by + r * 0.45, r * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(bx - r * 0.6, by + r * 0.55, r * 0.18, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -361,11 +443,28 @@ export function createRenderer(canvas) {
     }
     if (view.screen === SCREEN_PLAY || view.screen === SCREEN_KICKOFF) drawPower(view.power);
     if (view.screen === SCREEN_KICKOFF) {
-      ctx.fillStyle = PALETTE.text;
+      // The label sits over the stands, so it gets its own dark pill to read on.
+      const label = 'KICK OFF';
       ctx.font = 'bold 24px ' + FONT;
+      const tw = ctx.measureText(label).width;
+      const cx = VIEW.width / 2;
+      const cy = PITCH.y + PITCH.h + 56;
+      ctx.fillStyle = 'rgba(10,16,12,0.82)';
+      roundRect(ctx, cx - tw / 2 - 18, cy - 20, tw + 36, 40, 10);
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.panelEdge;
+      ctx.lineWidth = 1;
+      roundRect(ctx, cx - tw / 2 - 18, cy - 20, tw + 36, 40, 10);
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.text;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('KICK OFF', VIEW.width / 2, PITCH.y + PITCH.h + 56);
+      ctx.fillText(label, cx, cy + 1);
+    }
+    if (view.screen === SCREEN_FULLTIME) {
+      // The full-time veil dims the whole frame including the scoreboard, so
+      // the board is painted again on top, still legible at 90:00.
+      drawScoreboard(world);
     }
   }
 
